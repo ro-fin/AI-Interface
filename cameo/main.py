@@ -6,6 +6,7 @@ hotkeys. Process: vision worker (camera + hand model). Every input, intent and r
 import multiprocessing as mp
 import os
 import collections
+import json
 import queue
 import subprocess
 import threading
@@ -19,6 +20,7 @@ from .control.windows import WindowBackend
 from .eventlog import EventLog
 from .gestures.engine import GestureEngine, CONFIRM_HOLD
 from .gestures import classic
+from .gestures.sharehand import ShareHand
 from .control.pointer import Pointer, cursor, screen_size
 from .hud import Hud, CYAN, AMBER, GREEN, RED, DIM, STATUS_COLOUR
 from .pipeline import IntentPipeline
@@ -58,6 +60,8 @@ class Runtime:
         self.engine = GestureEngine(self.events.put, self.targets_at, (self.hud.width, self.hud.height), live=live)
         # The user's own signs drive the real mouse pointer; the plan's dock engine is the alternative.
         self.signs = classic.GestureEngine()
+        self.sharehand = ShareHand()  # the left hand: point, select a file, close to take, carry, open at another device
+        self.share_label = ''
         # Volume and brightness from signs: absolute levels with read-back; results come back like executor results.
         self.levels = Levels(on_done=lambda intent, result: self.events.put(('result', intent, result)), log=self.log)
         self.pointer = Pointer()
@@ -75,8 +79,11 @@ class Runtime:
         self.last_frame = None
         self.edge_windows = []  # Edge windows this Cameo opened (executor thread only): the only ones "close Edge" closes
         self.circle_at = -100
-        self.link = self.share = self.drop = self.devices = None
+        self.link = self.share = self.drop = self.devices = self.remote = self.receiver = None
         self.carry_label = ''
+        self.pair_prompt = None  # the pairing code on screen: two open palms answer yes, a fist no
+        self.pair_answer = classic.JoinSign(answer=True)
+        self.card_kind = None    # what the rail card's Do it / Cancel answer: 'invite' or None
         if link and live and os.environ.get('CAMEO_LINK', '1') != '0':
             self.start_link(hands)
         else:
@@ -159,6 +166,13 @@ class Runtime:
         if action.startswith('link.'):
             self.link_ui(action)
             return
+        if self.card_kind == 'invite' and action in ('control.confirm', 'control.cancel'):
+            # Another device invited this one: "Do it" accepts (join mode), "Cancel" ignores it.
+            self.card_kind = None
+            self.hud.show_card(None)
+            if action == 'control.confirm' and self.link:
+                self.link.join_mode()
+            return
         if self.share and action in ('control.confirm', 'control.cancel') and self.share.armed():
             # The card is showing an incoming carry: "Do it" drops it here without a camera, "Cancel" declines.
             if action == 'control.confirm':
@@ -203,6 +217,13 @@ class Runtime:
                 self.hud.chip('bridge', 'browser linked' if self.bridge_state else 'browser: no bridge', GREEN if self.bridge_state else AMBER)
                 self.bridge_since = time.monotonic()
             self.bridge_watchdog()
+            if self.remote:
+                if self.pipeline.paused and self.remote.active:
+                    self.remote.leave()  # Ctrl+Alt+P stops controlling another screen too
+                if self.remote.tick():
+                    self.hud.transcript('No hand for 30 s: the pointer is back on this screen', final=True)
+                if self.pipeline.paused:
+                    self.receiver.end('paused here')
             if self.share:
                 self.share.tick()
                 if time.monotonic() - getattr(self, 'panel_at', 0) >= 1:
@@ -238,6 +259,8 @@ class Runtime:
             return
         if self.gestures == 'classic':
             label = frame.get('pose') or 'no hand' if frame.get('hand') else 'no hand'
+            if frame.get('left'):
+                label = f"{label if frame.get('hand') else 'right: none'} · left: {frame['left'].get('pose') or '?'}"
             # A dark room is the commonest reason hands are missed: say so (the worker already brightens the picture).
             dim = ' · low light: face a lamp' if frame.get('light') is not None and frame['light'] < DARK else ''
             self.hud.chip('hand', f"{label} {frame.get('fps', 0):.0f} fps{dim}", CYAN if frame.get('hand') else AMBER if dim else DIM)
@@ -247,7 +270,7 @@ class Runtime:
             flash = flash[0] if flash and time.monotonic() - flash[1] < .6 else ''
             stroke = self.signs.stroke
             drawing = bool(stroke and stroke.travel >= classic.DRAW_MOVED)
-            if frame.get('hands', 0) >= 2:
+            if frame.get('hands', 0) >= 2 and not frame.get('left'):  # with the share hand in view, two hands are normal
                 names = {frame.get('pose'): 'CLAP TO SCREENSHOT'}
             shown = 'PAUSED' if self.pipeline.paused else self.link_label() or self.shrink_label or flash or ('DRAW ↻ EDGE  ↕ LIGHT  ↔ VOLUME' if drawing else names.get(frame.get('pose'), ''))
             if stroke and stroke.line and not self.pipeline.paused:
@@ -257,8 +280,14 @@ class Runtime:
             elif time.monotonic() - self.circle_at > SHAPE_SHOW:  # a finished shape stays up briefly, in green
                 self.hud.trail(stroke.path + [stroke.tip] if drawing and not self.pipeline.paused else None, self.pointer.margin)
             self.hud.skeleton(frame.get('points') if frame.get('hand') else None, self.pointer.margin, shown)
+            left = frame.get('left')
+            self.hud.skeleton_left(left.get('points') if left else None, self.pointer.margin, self.left_label(left) if left else '')
             # R5: a hold in progress fills an arc at the fingertip (sleep countdown, right click, minimize, grab).
             arming = self.signs.arming if frame.get('hand') and not self.pipeline.paused else None
+            left = frame.get('left')
+            if not arming and left and self.sharehand.progress and not self.pipeline.paused:
+                self.hud.progress(self.screen_of(left['x'], left['y']), *self.sharehand.progress)  # the left hand's hold
+                return
             self.hud.progress(self.screen_of(frame['x'], frame['y']) if arming else None, *(arming or (None, 0)))
             return
         engine = self.engine
@@ -302,7 +331,7 @@ class Runtime:
         t = frame['t']
         feature = {'pose': frame['pose'], 'x': frame['x'], 'y': frame['y'], 'pinch': frame.get('pinch', 1), 'curl': frame.get('curl'),
                    'palm_x': frame.get('palm_x', frame['x']), 'palm_y': frame.get('palm_y', frame['y']), 'roll': frame.get('roll'),
-                   'hands': frame.get('hands', 1), 'gap': frame.get('gap'), 'unit': frame.get('unit'),
+                   'hands': frame.get('hands', 1), 'gap': frame.get('gap'), 'pose2': frame.get('pose2'), 'unit': frame.get('unit'),
                    'aspect': frame.get('aspect')} if frame.get('hand') and frame.get('pose') else None
         if frame.get('hand') and frame.get('palm_x') is not None and frame.get('pose') in ('palm', 'four', 'neutral', 'fist', 'thumb'):
             # Only an open or closing hand carries the window: the drop (back to pointing) must not drag it again.
@@ -312,8 +341,16 @@ class Runtime:
         if feature is None and self.history and t - self.history[-1][0] > .3:
             self.history.clear()  # the hand left: old positions must never be clicked later
         self.sign_frames = getattr(self, 'sign_frames', 0) + 1
+        if feature:
+            self.last_unit = feature.get('unit') or getattr(self, 'last_unit', None)
+            self.last_point = (feature['x'], feature['y'])
+            if self.receiver and not (self.remote and self.remote.active):
+                self.receiver.local_hand()  # this device's own hand: its own signs win over another screen's input
+        if self.pair_prompt and self.pair_frame(feature, t):
+            return
         if self.share and self.carry_frame(frame, t):
             return
+        self.left_frame(frame.get('left'), t, feature)
         events = self.signs.update(feature, t)
         if os.environ.get('CAMEO_TRACE'):
             # Per-frame trace for live diagnosis (text only: pose, position, engine state, actions).
@@ -349,11 +386,24 @@ class Runtime:
         return recent[0][1] if recent else None
 
     def classic_action(self, action, value, t):
+        if self.remote and self.remote.active and action != 'join':
+            self.remote_action(action, value)
+            return
+        if action == 'move' and self.remote:
+            edge = self.edge.update(*value, getattr(self, 'last_unit', None), self.pointer.margin, time.monotonic())
+            if edge and self.cross(edge, value):
+                return
         if action == 'move':
             if self.pointer.move(*value):
                 self.history.append((t, cursor()))
             else:
                 self.hud.transcript('Paused 1.5 s: physical mouse moved', final=True)
+            return
+        if action == 'join':
+            if self.link:
+                self.link.join_mode()
+            else:
+                self.hud.transcript('Devices are off (Cameo was started without the link)', final=True)
             return
         if action == 'grab':
             self.grab_start()
@@ -564,6 +614,11 @@ class Runtime:
 
     def decide(self, decision):
         kind = decision[0]
+        if kind == 'run' and decision[1].action.startswith('link.'):
+            self.hud.show_card(None)
+            self.log.write(decision[1])
+            self.link_voice(decision[1].action)  # on the UI thread: the carry and the pointer session live here
+            return
         if kind == 'run':
             self.hud.show_card(None)
             self.log.write(decision[1])
@@ -716,7 +771,9 @@ class Runtime:
         if self.share:
             if how == 'lost':
                 x = self.palm_pos[0] if self.palm_pos else .5
-                carried = self.share.arm('left' if x < .25 else 'right' if x > .75 else '')
+                y = self.palm_pos[1] if self.palm_pos else .5
+                # The way the hand left this camera: the device placed that way in the layout is preferred.
+                carried = self.share.arm('left' if x < .25 else 'right' if x > .75 else 'up' if y < .2 else 'down' if y > .8 else '')
             else:
                 self.share.dropped_here()
         if g['kind'] == 'window':
@@ -750,14 +807,167 @@ class Runtime:
 
         def post(event):  # any thread -> the UI thread
             self.events.put({'kind': 'link', 'event': event})
-        self.link = LinkNode(state_dir() / 'link', caps=['camera'] if camera else [], on_event=post, confirm=self.confirm_pair)
+        self.link = LinkNode(state_dir() / 'link', caps=['camera'] if camera else [], on_event=post, confirm=self.confirm_pair,
+                             screen=[int(v) for v in screen_size()])
         self.inbox = inbox_dir()
-        self.share = Share(self.link, self.inbox, post, self.deliver)
-        self.link.on_frame = self.share.on_frame
+        self.link_settings = self.load_link_settings()
+        self.share = Share(self.link, self.inbox, post, self.deliver, accepting=lambda: self.link_settings['files'])
+        self.link.on_frame = self.link_frame
+        self.start_layout()
+        from .link.remote import EdgePush, RemoteControl, RemoteReceiver
+        self.remote = RemoteControl(self.link.send_fast, margin=self.pointer.margin)
+        self.edge = EdgePush()
+        # Another screen may move this pointer only with this device's own setting on, while not paused, and only a
+        # device placed in the layout; every event still runs through this Pointer's guards.
+        self.receiver = RemoteReceiver(self.pointer, lambda pid: self.link_settings['control'] and not self.pipeline.paused
+                                       and pid in self.screens.layout.screens, self.link.send_fast, post, screen_size)
         self.drop = DropDetector()
         clean_outbox(state_dir() / 'link' / 'outbox')
         self.link.start()
         self.hud.chip('link', 'no devices', DIM)
+
+    # -- the pointer on another screen ------------------------------------------------------------
+    def cross(self, edge, hand):
+        """The hand pushed past this screen's edge: continue on the screen placed there (True), if it is connected."""
+        width, height = screen_size()
+        x, y = cursor()
+        frac = y / max(1, height - 1) if edge in ('left', 'right') else x / max(1, width - 1)
+        found = self.screens.layout.neighbour(self.link.id, edge, frac)
+        if not found:
+            return False
+        pid, at = found
+        if pid not in {p['id'] for p in self.link.online()}:
+            self.hud.transcript(f'Screen {self.screens.layout.number(pid)} ({self.link.name_of(pid)}) is not connected', final=True)
+            return False
+        self.link.open_lane(pid)
+        self.remote.enter(pid, at, hand)
+        self.history.clear()  # no click here may use a position from before the crossing
+        self.flash = (f'→ SCREEN {self.screens.layout.number(pid)}', time.monotonic())
+        self.log.write({'type': 'remote', 'enter': pid, 'edge': edge, 'at': at})
+        return True
+
+    def remote_action(self, action, value):
+        """Signs while the pointer is on another screen: pointer, clicks, scroll and zoom go there; window signs wait."""
+        r = self.remote
+        if action == 'move':
+            edge = r.move(*value, getattr(self, 'last_unit', None))
+            found = self.screens.layout.neighbour(r.target, edge, r.frac_along(edge)) if edge else None
+            if found:
+                pid, at = found
+                r.leave()
+                if pid == self.link.id:  # back home: the pointer continues on this screen where it entered
+                    width, height = screen_size()
+                    self.pointer.send([('move', int(at[0] * (width - 1)), int(at[1] * (height - 1)))])
+                    self.pointer.last = cursor()
+                    self.edge.reset()
+                    self.flash = ('← THIS SCREEN', time.monotonic())
+                    self.log.write({'type': 'remote', 'home': edge})
+                else:
+                    self.link.open_lane(pid)
+                    r.enter(pid, at, value)
+                    self.flash = (f'→ SCREEN {self.screens.layout.number(pid)}', time.monotonic())
+                    self.log.write({'type': 'remote', 'enter': pid, 'edge': edge, 'at': at})
+            return
+        if action in ('click', 'right-click', 'open-target'):
+            r.click('right' if action == 'right-click' else 'left', double=action == 'open-target')
+        elif action == 'zoom':
+            r.wheel(value, zoom=True)
+        elif action == 'scroll':
+            r.wheel(value, amount=60)
+        elif action not in ('arm-target', 'sign-cancel', 'drag', 'resize', 'resize-end', 'level'):
+            self.flash = ('WINDOW SIGNS OFF ON ANOTHER SCREEN', time.monotonic())
+            return
+        if action != 'move':
+            self.log.write({'type': 'remote', 'sign': action, 'peer': r.target})
+
+    def link_voice(self, action):
+        """"send it to screen two" / "go to screen two"."""
+        if not self.link:
+            self.hud.transcript('Devices are off (Cameo was started without the link)', final=True)
+            return
+        _, verb, number = action.split('.')
+        pid = self.screens.layout.by_number(int(number))
+        if pid is None:
+            self.hud.transcript(f'There is no screen {number} in the layout (Devices > Screens)', final=True)
+            return
+        if verb == 'send':
+            why = 'that is this screen' if pid == self.link.id else self.share.send_to(pid)
+            if why == 'ok':
+                self.sharehand.cancel()
+                self.share_label = ''
+            else:
+                self.hud.transcript(f'Send to screen {number}: {why}', final=True)
+            return
+        if pid == self.link.id:
+            if self.remote.active:
+                self.remote.leave()
+                self.flash = ('← THIS SCREEN', time.monotonic())
+            return
+        if pid not in {p['id'] for p in self.link.online()}:
+            self.hud.transcript(f'Screen {number} ({self.link.name_of(pid)}) is not connected', final=True)
+            return
+        self.remote.leave()
+        self.link.open_lane(pid)
+        self.remote.enter(pid, (.5, .5), getattr(self, 'last_point', (.5, .5)))
+        self.flash = (f'→ SCREEN {number}', time.monotonic())
+
+    # -- screens: where each connected device stands, and this device's own settings ------------
+    def load_link_settings(self):
+        """This device's choices, never synced: receive files (on), allow pointer control from other screens (off)."""
+        from .paths import state_dir
+        settings = {'files': True, 'control': False}
+        try:
+            settings.update({k: bool(v) for k, v in json.loads((state_dir() / 'link' / 'settings.json').read_text()).items() if k in settings})
+        except (OSError, ValueError, AttributeError):
+            pass
+        return settings
+
+    def set_link_setting(self, name, value):
+        from .link.node import _write_private
+        from .paths import state_dir
+        self.link_settings[name] = bool(value)
+        _write_private(state_dir() / 'link' / 'settings.json', self.link_settings)
+        self.log.write({'type': 'link', 'setting': name, 'value': bool(value)})
+
+    def start_layout(self):
+        from .link.layout import Layout, LayoutSync
+        from .link.node import _write_private
+        from .paths import state_dir
+        path = state_dir() / 'link' / 'layout.json'
+        try:
+            layout = Layout.from_dict(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            layout = Layout()
+        self.screens = LayoutSync(self.link.id, self.link.name, self.link.screen, layout, send=self.link.send, online=self.link.online,
+                                  save=lambda d: _write_private(path, d),
+                                  changed=lambda: self.events.put({'kind': 'link', 'event': {'type': 'layout'}}))
+
+    def link_frame(self, pid, h, payload):
+        """Frames from a connected device (its link's thread). Layout and identify go to the UI thread; the rest is the carry."""
+        t = h.get('t')
+        if t in ('layout', 'identify', 'rc_ok', 'rc_refused', 'rc_ack'):
+            self.events.put({'kind': 'link', 'event': {'type': 'frame', 'peer': pid, 'h': h}})
+        elif t in ('rc_start', 'rc_end', 'input'):
+            self.receiver.on_frame(pid, h)  # at once, on the link's thread: the pointer must not wait for the UI loop
+        else:
+            self.share.on_frame(pid, h, payload)
+
+    def apply_layout(self):
+        """Each connected device's direction from this screen (for carrying a grab toward it)."""
+        layout = self.screens.layout
+        for pid in self.link.known:
+            if pid in layout.screens:
+                self.link.set_side(pid, layout.direction(self.link.id, pid))
+        if self.devices and self.devices.alive:
+            self.devices.refresh_screens()
+
+    def identify(self, broadcast=True):
+        """Every connected screen shows its big number for 3 s."""
+        no = self.screens.layout.number(self.link.id)
+        self.hud.banner(f'{no}' if no else '?', 3)
+        if broadcast:
+            for p in self.link.online():
+                self.link.send(p['id'], {'t': 'identify'})
 
     def confirm_pair(self, peer, code, role):
         """Called on the link's thread during pairing; waits for the person's answer in the pairing prompt."""
@@ -798,9 +1008,81 @@ class Runtime:
         system.open_path(paths[0] if len(paths) == 1 else paths[0].parent)
         return 'sent', {'detail': f'{len(paths)} item(s) saved'}
 
+    def left_label(self, left):
+        """What the left (share) hand is doing, next to its fingertips."""
+        state = self.sharehand.state
+        if state == 'holding':
+            return 'LEFT · HOLDING · CARRY OUT OF VIEW'
+        if state == 'selected':
+            return 'LEFT · SELECTED · CLOSE TO TAKE'
+        return {'point': 'LEFT · POINT', 'two': 'LEFT · HOLD TO SELECT', 'fist': 'LEFT · FIST', 'palm': 'LEFT · OPEN'}.get(left.get('pose'), 'LEFT')
+
+    def left_frame(self, left, t, main):
+        """The left (share) hand: point, select a file (index + middle), close to take it, carry it out of view."""
+        for action, value in self.sharehand.update(left, t):
+            if self.pipeline.paused:
+                continue
+            if action != 'share-point':
+                self.log.write({'type': 'share-hand', 'action': action})
+            try:
+                self.left_action(action, value, main)
+            except RuntimeError as error:
+                self.hud.transcript(str(error), final=True)
+
+    def left_action(self, action, value, main):
+        if action == 'share-point':
+            # The right hand has the pointer whenever it is in view; the left one points only on its own.
+            if not main and not (self.remote and self.remote.active) and self.pointer.move(*value):
+                self.history.append((time.monotonic(), cursor()))
+            return
+        if not self.share:
+            self.sharehand.cancel()
+            self.hud.transcript('Sharing needs the device link (Cameo was started without it)', final=True)
+            return
+        if action == 'share-select':
+            from .link.content import files_under
+            at = cursor()
+            content = files_under(at)
+            if not content:
+                self.sharehand.cancel()
+                self.hud.transcript('Left hand: point at a file on the desktop or in a folder, then hold index + middle', final=True)
+                return
+            self.share.grab(lambda: content)  # the token is made now and the file starts travelling to the devices
+            self.share_label = f"SELECTED {content['label'][:24]} · CLOSE LEFT HAND TO TAKE"
+            self.hud.toast(at[0] + 14, at[1] + 14, f"Selected {content['label'][:40]}", CYAN)
+        elif action == 'share-take':
+            self.share_label = 'HOLDING · CARRY YOUR CLOSED LEFT HAND TO THE OTHER SCREEN'
+            self.hud.transcript('Holding it: move your closed left hand out of view, open it at the other device', final=True)
+        elif action == 'share-carry':
+            x, y = value
+            self.share_label = ''
+            if not self.share.arm('left' if x < .25 else 'right' if x > .75 else 'up' if y < .2 else 'down' if y > .8 else ''):
+                self.hud.transcript('Nothing selected to carry', final=True)
+        elif action in ('share-put-back', 'share-unselect'):
+            self.share_label = ''
+            self.share.dropped_here()  # withdraws the token: the other devices delete what they staged
+            self.hud.transcript('Put back: nothing was sent' if action == 'share-put-back' else f'Selection let go ({value})', final=True)
+
+    def pair_frame(self, feature, t):
+        """While a pairing code is on screen the hand only answers it: two open palms = yes, a fist = no."""
+        prompt = self.pair_prompt
+        if prompt.closed:
+            self.pair_prompt = None
+            return False
+        answer = None if self.pipeline.paused else self.pair_answer.update(feature, t)
+        self.signs.reset()
+        progress = self.pair_answer.progress
+        self.signs.arming = (('no' if feature and feature['pose'] == 'fist' else 'pair'), progress) if progress else None
+        if answer:
+            self.log.write({'type': 'link', 'pair_answer': answer, 'via': 'sign'})
+            prompt.done(answer == 'join')
+        return True
+
     def carry_frame(self, frame, t):
         """Every hand frame, before the signs. True = the frame belongs to a carry (the signs do not see it)."""
-        conf = self.drop.update(frame.get('pose') if frame.get('hand') else None, t, frame.get('size'))
+        # The left (share) hand carries files, so a drop is watched on it first, else on the main hand.
+        hand = frame.get('left') or (frame if frame.get('hand') else None)
+        conf = self.drop.update(hand.get('pose') if hand else None, t, hand.get('size') if hand else None)
         if self.share.armed():
             # Another device's carry waits here: the hand can only drop it (no pointer, clicks or minimize meanwhile).
             self.signs.reset()
@@ -844,6 +1126,15 @@ class Runtime:
         return rows
 
     def link_label(self):
+        if self.remote and self.remote.active:
+            rtt = getattr(self, 'remote_rtt', None)
+            return f"→ SCREEN {self.screens.layout.number(self.remote.target)} · window signs off{f' · {rtt * 1000:.0f} ms' if rtt else ''}"
+        if self.pair_prompt:
+            return 'SAME CODE? TWO PALMS = YES · FIST = NO'
+        if self.share_label and self.sharehand.state != 'idle':
+            return self.share_label
+        if self.link and self.link.joining():
+            return 'JOINING · two open palms on the other device too'
         if not self.share:
             return ''
         if self.share.armed():
@@ -860,7 +1151,7 @@ class Runtime:
             else:
                 from .link.ui import DevicesWindow
                 self.inbox.mkdir(parents=True, exist_ok=True)
-                self.devices = DevicesWindow(self.root, self.link, self.inbox, lambda: system.open_path(self.inbox))
+                self.devices = DevicesWindow(self.root, self.link, self.inbox, lambda: system.open_path(self.inbox), runtime=self)
         elif action == 'link.inbox':
             self.inbox.mkdir(parents=True, exist_ok=True)
             system.open_path(self.inbox)
@@ -871,9 +1162,58 @@ class Runtime:
         if kind == 'net_log':
             self.log.write({'type': 'link', 'event': ev})
             return
+        if kind == 'frame':
+            if ev['h'].get('t') == 'layout':
+                self.screens.on_frame(ev['peer'], ev['h'])
+            elif ev['h'].get('t') == 'identify':
+                self.identify(broadcast=False)
+            elif ev['h'].get('t') == 'rc_ack':
+                rtt = self.remote.on_ack(ev['h'])
+                if rtt is not None:
+                    self.remote_rtt = rtt if getattr(self, 'remote_rtt', None) is None else .9 * self.remote_rtt + .1 * rtt
+            elif ev['h'].get('t') == 'rc_refused' and self.remote.target == ev['peer']:
+                self.remote.target = None
+                self.hud.transcript(f"{self.link.name_of(ev['peer'])}: {ev['h'].get('reason', 'refused')}", final=True)
+                self.log.write({'type': 'remote', 'refused': ev['h'].get('reason'), 'peer': ev['peer']})
+            return
+        if kind == 'controlled':
+            name = self.link.name_of(ev['peer'])
+            self.log.write({'type': 'remote', 'controlled_by': ev['peer'], 'on': ev['on'], 'why': ev.get('why')})
+            if ev['on']:
+                self.hud.chip('link', f'controlled from {name}', AMBER)
+                self.hud.transcript(f'{name} is moving the pointer here (Ctrl+Alt+P stops it)', final=True)
+            else:
+                self.hud.transcript(f"{name} stopped controlling this screen ({ev.get('why', '')})", final=True)
+                self.link_event({'type': 'peers'})
+            return
+        if kind == 'layout':
+            self.apply_layout()
+            return
+        if kind == 'peer_offline':
+            self.receiver.peer_gone(ev['id'])
+            if self.remote.target == ev['id']:
+                self.remote.target = None
+                self.hud.transcript(f"{ev['peer']} went offline: the pointer is back here", final=True)
+        if kind == 'peer_online':
+            peer = self.link.peers().get(ev['id'], {})
+            self.screens.peer_online(ev['id'], peer.get('name', ev['peer']), peer.get('screen'))
         if kind == 'pair_prompt':
             from .link.ui import PairPrompt
-            PairPrompt(self.root, ev['peer'], ev['code'], ev['reply'])
+            self.pair_answer.reset()
+            self.pair_answer.fired = True  # the palms that started join mode must open again before they answer
+            self.pair_prompt = PairPrompt(self.root, ev['peer'], ev['code'], ev['reply'])
+            return
+        if kind == 'join_mode':
+            self.log.write({'type': 'link', 'event': ev})
+            if ev['on']:
+                self.hud.transcript(f"Joining for {ev['seconds']:.0f} s: show two open palms on the other device (or tick this one there)", final=True)
+                self.hud.chip('link', 'joining…', CYAN)
+            return
+        if kind == 'invited':
+            self.log.write({'type': 'link', 'event': ev})
+            if not self.pair_prompt and not (self.share and self.share.armed()):
+                self.card_kind = 'invite'
+                self.hud.show_card(f"{ev['peer']} wants to connect.\nShow two open palms (or press Do it) to accept.")
             return
         if kind not in ('progress', 'receiving'):
             self.log.write({'type': 'link', 'event': ev})
@@ -883,6 +1223,9 @@ class Runtime:
             if kind != 'peers':
                 self.hud.add_log(f"{ev['peer']} {'online' if kind == 'peer_online' else 'offline'}", 'verified' if kind == 'peer_online' else 'cancelled')
         elif kind == 'pair_result':
+            if self.card_kind == 'invite':
+                self.card_kind = None
+                self.hud.show_card(None)
             text = f"Paired with {ev['peer']}" if ev['ok'] else f"Pairing with {ev['peer']} failed: {ev.get('reason', '')}"
             self.hud.add_log(text[:60], 'verified' if ev['ok'] else 'failed')
             self.hud.transcript(text, final=True)
@@ -904,8 +1247,10 @@ class Runtime:
             self.hud.add_log(ev['reason'][:60], 'failed' if kind == 'carry_failed' else 'cancelled')
             self.hud.transcript(ev['reason'], final=True)
         elif kind == 'incoming':
+            self.card_kind = None
             what = 'page' if ev['kind'] == 'link' else 'files'
-            self.hud.show_card(f"{ev['peer']} is carrying {what}: {ev['label'][:80]}\nOpen your hand here to drop it (or press Do it).")
+            ready = f" · {ev['ready']:.0%} already here" if ev.get('ready') else ''
+            self.hud.show_card(f"{ev['peer']} is carrying {what}: {ev['label'][:80]}{ready}\nOpen your hand here to drop it (or press Do it).")
         elif kind == 'claimed':
             self.hud.show_card(None)
             self.hud.transcript(f"Dropped here: receiving {ev['label']}...", final=True)

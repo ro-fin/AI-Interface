@@ -23,6 +23,8 @@ ACTIONS = {'browser.focus_or_open', 'tab.new', 'tab.next', 'tab.prev', 'tab.clos
            'message.draft', 'message.send', 'app.open', 'media.play', 'web.search', 'web.open',
            'browser.edge_open', 'browser.edge_close', 'screen.capture', 'volume.up', 'volume.down', 'session.lock', 'session.sleep',
            'display.brightness_up', 'display.brightness_down', 'volume.set', 'display.brightness_set'}
+# Screens in the device layout: send what the hand carries to screen n / move the pointer onto screen n.
+ACTIONS |= {f'link.{verb}.{n}' for verb in ('send', 'go') for n in range(1, 6)}
 
 _ids = itertools.count(1)
 

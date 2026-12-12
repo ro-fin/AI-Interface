@@ -59,6 +59,11 @@ pw = palm width, about 8 cm: distances mean the same near the camera and far fro
 | Grab, then move the closed hand out of view | hand gone 0.3 s while closed | Carry it to a paired device | read back |
 | Little finger alone, held still | countdown from 1 s, sleep at 1.5 s; moving > 0.2 pw or another pose cancels | The computer sleeps | sent (no read-back exists) |
 | Clap (two hands meet) | apart > 2 hand sizes, then touching within 0.6 s | Screenshot to Pictures/Screenshots; other signs wait 0.8 s | read back |
+| Two open palms, apart, held still | both hands palm, gap > 2 hand sizes, travel < 0.3 pw, 1.5 s (arc fills); while a pairing code shows, a fist held 0.6 s says no | Join devices: accept pairing for 60 s, or say yes to the 6-digit code on screen | read back |
+| LEFT hand: point | every frame, while the right hand is out of view | Move the pointer onto a file | guarded input |
+| LEFT hand: index + middle, held still | 0.5 s, travel < 0.3 pw (arc fills) | Select the file(s) under the pointer: its token is made and it starts travelling to the connected devices | read back |
+| LEFT hand: close to a fist | fist 0.3 s after selecting (within 15 s) | Take the selection | read back |
+| LEFT hand: carry it out of view closed, open it at another device | hand gone 0.3 s while closed; opening here (0.2 s) puts it back | Received there at once (already staged), SHA-256 checked | read back |
 <!-- signs:end -->
 
 Measured signs (the lines, the circle, sleep) run in one sign machine (`gestures/signs.py`): each has a start, a value

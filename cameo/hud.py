@@ -18,6 +18,7 @@ from .paths import WINDOWS, state_dir
 
 CYAN, AMBER, RED, GREEN = '#38E1FF', '#FFB547', '#FF5D5D', '#5DFFB0'
 GLASS, EDGE, TEXT, DIM = '#080C12', '#1E3A48', '#E8F6FF', '#7F95A3'
+LEFT = '#C79BFF'  # the left (share) hand's marks
 KEY = '#010203'  # transparent colour key for the overlay
 FONT, MONO = ('Segoe UI', 'Consolas') if WINDOWS else ('Ubuntu', 'Ubuntu Mono')  # Tk falls back if missing
 RAIL_WIDTH = 340
@@ -70,6 +71,9 @@ class Hud:
         self.brackets = [self.canvas.create_line(0, 0, 0, 0, 0, 0, fill=CYAN, width=3, state='hidden') for _ in range(4)]
         self.bracket_label = self.canvas.create_text(0, 0, text='', fill=CYAN, anchor='sw', font=(FONT, 11, 'bold'), state='hidden')
         self.tips = [self.canvas.create_oval(0, 0, 0, 0, fill='#D6FFF4', outline='', state='hidden') for _ in TIPS]
+        # The left (share) hand: its own fingertips and label, in violet, so both hands are seen at once.
+        self.left_tips = [self.canvas.create_oval(0, 0, 0, 0, fill=LEFT, outline='', state='hidden') for _ in TIPS]
+        self.left_label = self.canvas.create_text(0, 0, text='', fill=LEFT, anchor='sw', font=(FONT, 11, 'bold'), state='hidden')
         self.sign_label = self.canvas.create_text(0, 0, text='', fill=GREEN, anchor='sw', font=(FONT, 12, 'bold'), state='hidden')
         self.trail_line = self.canvas.create_line(0, 0, 0, 0, fill=CYAN, width=4, smooth=True, capstyle='round', state='hidden')
         self.paused_glyph = self.canvas.create_text(self.width // 2, 40, text='CONTROLS PAUSED', fill=AMBER, font=(FONT, 16, 'bold'), state='hidden')
@@ -99,20 +103,27 @@ class Hud:
 
     def skeleton(self, points, margin, label=''):
         """Draws the five fingertips (mirrored camera landmarks) with the same camera-to-screen mapping as the pointer."""
+        self._tips(self.tips, self.sign_label, points, margin, label, AMBER, '#D6FFF4')
+
+    def skeleton_left(self, points, margin, label=''):
+        """The left (share) hand's fingertips, in violet, beside the main hand's."""
+        self._tips(self.left_tips, self.left_label, points, margin, label, CYAN, LEFT)
+
+    def _tips(self, tips, label_item, points, margin, label, index_colour, colour):
         if not points or len(points) != 21:
-            for item in self.tips + [self.sign_label]:
+            for item in tips + [label_item]:
                 self.canvas.itemconfigure(item, state='hidden')
             return
         span = 1 - 2 * margin
         coords = [(max(0, min(self.width - 1, (x - margin) / span * (self.width - 1))),
                    max(0, min(self.height - 1, (y - margin) / span * (self.height - 1)))) for x, y in points]
-        for item, index in zip(self.tips, TIPS):
+        for item, index in zip(tips, TIPS):
             x, y = coords[index]
-            r = 7 if index == 8 else 5  # the index tip is the pointer: a little larger, in amber
+            r = 7 if index == 8 else 5  # the index tip is the pointer: a little larger, in its own colour
             self.canvas.coords(item, x - r, y - r, x + r, y + r)
-            self.canvas.itemconfigure(item, state='normal', fill=AMBER if index == 8 else '#D6FFF4')
-        self.canvas.coords(self.sign_label, coords[8][0] + 12, coords[8][1] - 10)
-        self.canvas.itemconfigure(self.sign_label, text=label, state='normal' if label else 'hidden')
+            self.canvas.itemconfigure(item, state='normal', fill=index_colour if index == 8 else colour)
+        self.canvas.coords(label_item, coords[8][0] + 12, coords[8][1] - 10)
+        self.canvas.itemconfigure(label_item, text=label, state='normal' if label else 'hidden')
 
     def trail(self, points, margin, colour=CYAN, shape=None):
         """The shortcut being drawn with index + middle (mirrored camera points, same mapping as the pointer).
@@ -202,6 +213,11 @@ class Hud:
     def toast(self, x, y, text, colour):
         item = self.canvas.create_text(x, y, text=text, fill=colour, font=(FONT, 13, 'bold'), anchor='nw')
         self.toasts.append((item, time.monotonic() + 3))
+
+    def banner(self, text, seconds=3, colour=CYAN):
+        """Big text in the middle of the screen (Identify shows this screen's number)."""
+        item = self.canvas.create_text(self.width // 2, self.height // 2, text=text, fill=colour, font=(FONT, 160, 'bold'))
+        self.toasts.append((item, time.monotonic() + seconds))
 
     def paused(self, value):
         self.canvas.itemconfigure(self.paused_glyph, state='normal' if value else 'hidden')

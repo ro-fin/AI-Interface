@@ -58,6 +58,19 @@ class Pointer:
         self.last = cursor()
         return True
 
+    def physical_moved(self):
+        """For input from another screen: True while the physical mouse has priority (it moved in the last 1.5 s)."""
+        now = time.monotonic()
+        current = cursor()
+        if self.last and max(abs(current[i] - self.last[i]) for i in (0, 1)) > 15:
+            self.pause_until = now + 1.5
+            self.last = current
+        return now < self.pause_until
+
+    def remote_moved(self):
+        """After input from another screen: where the pointer is now is ours, not the physical mouse's."""
+        self.last = cursor()
+
     def click(self, point=None, button='left', double=False):
         events = [('move',) + tuple(point)] if point else []
         for _ in range(2 if double else 1):

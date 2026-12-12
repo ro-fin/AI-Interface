@@ -33,6 +33,10 @@ RULES = [
     ('send it', 'control.confirm', None),
     ('send [the] message', 'control.confirm', None),
 ]
+# The screens in the device layout: "send it to screen two" drops what the hand carries there without a camera;
+# "go to screen two" moves the pointer onto that screen.
+for _n, _word in enumerate(('one', 'two', 'three', 'four', 'five'), 1):
+    RULES += [(f'send [it] to screen {_word}', f'link.send.{_n}', None), (f'(go|move) to screen {_word}', f'link.go.{_n}', None)]
 
 
 def expand(pattern):

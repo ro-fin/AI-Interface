@@ -5,6 +5,12 @@ Ported from AETHER's node (aether/core/aether/net/aether_node.py), with the same
   it never trusts or connects to an unpaired one.
 - Pairing: Diffie-Hellman (RFC 3526 group 14) with the dialer committing to its share first; both screens show the
   same 6-digit code and a person confirms on EACH device. The pairing key is stored in the state folder.
+  A device answers a pairing request only while its person asked for it: join mode (two open palms) or an
+  invitation (the other device ticked in the panel). Two devices that both accept each other (seen in their
+  beacons) pair by themselves: the smaller node id dials, so they never dial each other at once.
+- Choosing: each paired device has an 'enabled' flag (the panel's tick); only enabled devices are connected.
+- Input lane: a second link to a paired device (same authentication, hello lane='input') that carries only pointer
+  input while one screen controls another, so a file streaming on the main link never delays the pointer.
 - Every connection runs a fresh Diffie-Hellman exchange, proven with the stored pairing key, so an old key cannot
   decrypt past traffic. Every frame after that is AES-256-GCM encrypted with a per-direction key and a counter
   nonce: frames cannot be read, forged, replayed or reordered.
@@ -34,6 +40,7 @@ MAX_FRAME = 4 * 1024 * 1024
 HEARTBEAT_S = 1.0
 OFFLINE_S = 4.5     # no frame for this long: the peer is offline
 CODE_TTL_S = 120.0
+JOIN_S = 60.0       # join mode (two open palms) and an invitation (ticking a device in the panel) last this long
 
 # RFC 3526 2048-bit MODP group 14.
 _P = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD'
@@ -51,13 +58,22 @@ def _mac(key, *parts):
 
 def _write_private(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
+    # One temporary file per writer: two threads saving at once must not rename each other's half-written file.
+    tmp = path.with_suffix(f'.{os.getpid()}-{threading.get_ident()}.tmp')
     tmp.write_text(json.dumps(data, indent=2))
     try:
         os.chmod(tmp, 0o600)
     except OSError:
         pass
-    os.replace(tmp, path)
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: another writer (or a virus scanner) has the file open for a moment
+            if attempt == 9:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(.05)
 
 
 def local_ip():
@@ -80,6 +96,18 @@ def broadcast_targets(ip):
     if len(parts) == 4 and not ip.startswith('127.'):
         out.append('.'.join(parts[:3] + ['255']))
     return out
+
+
+def _screen_ok(screen):
+    return (isinstance(screen, list) and len(screen) == 2 and all(isinstance(v, int) and 0 < v < 100_000 for v in screen))
+
+
+def _screen_text(text):
+    try:
+        w, h = (int(v) for v in text.split('x'))
+        return [w, h] if _screen_ok([w, h]) else None
+    except ValueError:
+        return None
 
 
 class LinkError(Exception):
@@ -174,7 +202,9 @@ class Session:
         self.platform = info.get('platform', '')
         self.caps = [c for c in info.get('caps', []) if isinstance(c, str)]
         self.port = int(info.get('port', PORT))  # where the peer listens (several peers can share one address)
+        self.screen = info.get('screen') if _screen_ok(info.get('screen')) else None
         self.dialer_id = dialer_id
+        self.lane = False
         self.since = time.time()  # when this link came up
         self.rtt_ms = None        # round trip of the last heartbeat
 
@@ -198,7 +228,7 @@ class LinkNode:
     """The same node on every device: pairs, sends and receives. Device facts come from the state folder."""
 
     def __init__(self, state, name=None, caps=None, on_frame=None, on_event=None, confirm=None,
-                 port=PORT, bind='0.0.0.0', discovery=True, disc_port=DISC_PORT):
+                 port=PORT, bind='0.0.0.0', discovery=True, disc_port=DISC_PORT, screen=None):
         self.state = Path(state)
         ident_path = self.state / 'node.json'
         ident = json.loads(ident_path.read_text()) if ident_path.exists() else {}
@@ -216,6 +246,7 @@ class LinkNode:
         self.peers_path = self.state / 'peers.json'
         self.known = json.loads(self.peers_path.read_text()) if self.peers_path.exists() else {}
         self.sessions = {}
+        self.lanes = {}       # node_id -> Session of the input lane (only while a screen is controlled)
         self.discovered = {}  # node_id -> {name, addr, port, platform, seen}
         self.pairing = None
         self.lock = threading.RLock()
@@ -224,6 +255,11 @@ class LinkNode:
         self.listening = None  # True / False once the listener tried to bind
         self.listen_error = ''
         self.srv = self.zc = None
+        self.screen = list(screen) if screen else None  # [width, height] of this device's screen, for the layout
+        self.join_until = 0.0     # monotonic time join mode ends
+        self.invited = {}         # node_id -> monotonic time the invitation ends
+        self.pair_tried = {}      # node_id -> when an automatic pairing dial last started
+        self.invited_by = {}      # node_id -> when that device's invitation was last announced here
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self):
@@ -233,8 +269,8 @@ class LinkNode:
             threading.Thread(target=self._discover_loop, name='link-discover', daemon=True).start()
             threading.Thread(target=self._mdns, name='link-mdns', daemon=True).start()
         threading.Thread(target=self._heartbeat_loop, name='link-heartbeat', daemon=True).start()
-        for k in list(self.known.values()):  # paired devices reconnect by themselves (never re-pair silently)
-            if k.get('addr'):
+        for k in list(self.known.values()):  # chosen paired devices reconnect by themselves (never re-pair silently)
+            if k.get('addr') and k.get('enabled', True):
                 self.connect(k['addr'], int(k.get('port', PORT)))
 
     def stop(self):
@@ -266,6 +302,7 @@ class LinkNode:
             for pid, k in self.known.items():
                 s = self.sessions.get(pid)
                 out[pid] = {'id': pid, 'name': k.get('name', pid), 'paired': True, 'online': bool(s and s.online),
+                            'enabled': k.get('enabled', True), 'screen': (s.screen if s else None) or k.get('screen'),
                             'side': k.get('side', ''), 'addr': s.link.addr if s else k.get('addr'),
                             'platform': s.platform if s else k.get('platform', ''), 'caps': s.caps if s else [],
                             'port': s.port if s else k.get('port', PORT), 'rtt_ms': s.rtt_ms if s and s.online else None,
@@ -273,15 +310,71 @@ class LinkNode:
             for pid, d in self.discovered.items():
                 if pid not in out and time.time() - d['seen'] < 10:
                     out[pid] = {'id': pid, 'name': d['name'], 'paired': False, 'online': True, 'side': '',
-                                'addr': d['addr'], 'port': d['port'], 'platform': d.get('platform', ''), 'caps': []}
+                                'addr': d['addr'], 'port': d['port'], 'platform': d.get('platform', ''), 'caps': [],
+                                'enabled': False, 'screen': d.get('screen'), 'joining': bool(d.get('join')),
+                                'invited': self.invited.get(pid, 0) > time.monotonic(),
+                                'inviting': time.monotonic() - self.invited_by.get(pid, -100) < 5}
         return out
 
     def online(self):
         return [p for p in self.peers().values() if p['paired'] and p['online']]
 
+    # -- choosing and joining ------------------------------------------------------------------
+    def joining(self):
+        return time.monotonic() < self.join_until
+
+    def join_mode(self, seconds=JOIN_S):
+        """Accept pairing from any device for a while (two open palms); 0 ends it."""
+        self.join_until = time.monotonic() + seconds if seconds else 0.0
+        self._emit({'type': 'join_mode', 'on': bool(seconds), 'seconds': seconds})
+        self._emit({'type': 'peers'})
+
+    def accepts_pairing(self, peer_id):
+        now = time.monotonic()
+        return now < self.join_until or self.invited.get(peer_id, 0) > now
+
+    def invite(self, peer_id, seconds=JOIN_S):
+        """The person chose a device seen nearby: accept pairing with it, and tell it so in the beacon. Pairing
+        starts once that device accepts too (its person ticks this one, or shows two open palms)."""
+        self.invited[peer_id] = time.monotonic() + seconds
+        self._emit({'type': 'peers'})
+        d = self.discovered.get(peer_id)
+        if d:
+            self._maybe_pair(peer_id, d)
+
+    def uninvite(self, peer_id):
+        self.invited.pop(peer_id, None)
+        self._emit({'type': 'peers'})
+
+    def set_enabled(self, peer_id, on):
+        """The panel's tick on a paired device: connected while on; off closes the link but keeps the pairing."""
+        with self.lock:
+            k = self.known.get(peer_id)
+            if not k:
+                return
+            k['enabled'] = bool(on)
+            _write_private(self.peers_path, self.known)
+            s = self.sessions.get(peer_id)
+        if not on and s:
+            s.link.close()
+        if on and k.get('addr'):
+            self.connect(k['addr'], int(k.get('port', PORT)))
+        self._emit({'type': 'peers'})
+
+    def _maybe_pair(self, pid, d):
+        """Both devices accept each other: the smaller node id dials and the pairing code appears on both."""
+        if pid in self.known or not self.accepts_pairing(pid):
+            return
+        if not (d.get('join') or self.id in d.get('invite', ())):
+            return
+        if self.id > pid or time.monotonic() - self.pair_tried.get(pid, -100) < 8:
+            return
+        self.pair_tried[pid] = time.monotonic()
+        self.connect(d['addr'], d['port'], allow_pair=True)
+
     def set_side(self, peer_id, side):
         with self.lock:
-            if peer_id in self.known and side in ('left', 'right', ''):
+            if peer_id in self.known and side in ('left', 'right', 'up', 'down', '') and self.known[peer_id].get('side', '') != side:
                 self.known[peer_id]['side'] = side
                 _write_private(self.peers_path, self.known)
         self._emit({'type': 'peers'})
@@ -387,21 +480,21 @@ class LinkNode:
             link.close()
             if allow_pair:
                 self._emit({'type': 'pair_result', 'ok': False, 'peer': host, 'reason': str(e)})
-            return 'stop' if any(w in str(e) for w in ('pairing', 'not paired', 'rejected', 'itself')) else False
+            return 'stop' if any(w in str(e) for w in ('pairing', 'not paired', 'rejected', 'itself', 'disabled')) else False
         while self.sessions.get(session.id) is session and not self._stop.is_set():
             time.sleep(.5)
         return True
 
     def _hello(self, nonce, **kw):
         return {'t': 'hello', 'v': 1, 'app': 'cameo', 'id': self.id, 'name': self.name, 'platform': sys.platform,
-                'caps': self.caps, 'nonce': nonce, 'port': self.port, **kw}
+                'caps': self.caps, 'nonce': nonce, 'port': self.port, 'screen': self.screen, **kw}
 
-    def _handshake(self, link, dialer, allow_pair=False, port=PORT):
+    def _handshake(self, link, dialer, allow_pair=False, port=PORT, lane=''):
         priv = secrets.randbits(256)
         pub = format(pow(_G, priv, _P), 'x')
         nonce = secrets.token_hex(16)
         if dialer:  # commit to the key share first, so neither side can grind the confirmation code
-            link.send(self._hello(nonce, commit=hashlib.sha256(f'{pub}|{nonce}'.encode()).hexdigest()))
+            link.send(self._hello(nonce, commit=hashlib.sha256(f'{pub}|{nonce}'.encode()).hexdigest(), lane=lane))
             peer, _ = link.recv()
             if peer.get('t') != 'hello' or 'dh' not in peer or peer.get('app') != 'cameo':
                 raise LinkError('not a Cameo device')
@@ -423,11 +516,15 @@ class LinkNode:
             raise LinkError('bad key share')
         shared = format(pow(pv, priv, _P), 'x').encode()
         pid, pname = str(peer['id'])[:40], str(peer.get('name', peer['id']))[:60]
+        lane = lane if dialer else ('input' if peer.get('lane') == 'input' else '')
         n_d, n_a = (nonce, peer['nonce']) if dialer else (peer['nonce'], nonce)
         id_d, id_a = (self.id, pid) if dialer else (pid, self.id)
         dh_d, dh_a = (pub, peer_pub) if dialer else (peer_pub, pub)
         transcript = f'{id_d}|{id_a}|{n_d}|{n_a}|{dh_d}|{dh_a}'.encode()
         stored = self.known.get(pid, {}).get('key')
+        if stored and not self.known[pid].get('enabled', True):
+            link.send({'t': 'disabled'})
+            raise LinkError(f'{pname} is switched off in the panel here (disabled)')
         key = None
         if dialer:
             if stored:
@@ -435,13 +532,19 @@ class LinkNode:
                 r, _ = link.recv()
                 if r.get('t') == 'auth_ok' and hmac.compare_digest(r.get('proof', ''), _mac(bytes.fromhex(stored), b'acceptor', transcript)):
                     key = bytes.fromhex(stored)
+                elif r.get('t') == 'disabled':
+                    raise LinkError(f'{pname} has this device switched off in its panel (disabled)')
                 elif r.get('t') != 'need_pair':
                     raise LinkError('authentication rejected')
             if key is None:
-                if not allow_pair:
+                if not allow_pair or lane:
                     raise LinkError('not paired (pair from the Devices window)')
                 link.send({'t': 'pair'})
                 r, _ = link.recv()
+                if r.get('t') == 'pair_refused':
+                    raise LinkError(f'pairing refused: {pname} is not accepting (show two open palms there, or tick this device in its panel)')
+                if r.get('t') == 'disabled':
+                    raise LinkError(f'{pname} has this device switched off in its panel (disabled)')
                 if r.get('t') != 'pair_ready':
                     raise LinkError('pairing refused by the other device (busy)')
                 key = self._confirm_pair(link, shared, transcript, pname, 'dialer')
@@ -454,8 +557,13 @@ class LinkNode:
                 if m.get('t') == 'auth':
                     link.send({'t': 'need_pair'})
                     m, _ = link.recv()
-                if m.get('t') != 'pair':
+                if m.get('t') == 'disabled':
+                    raise LinkError(f'{pname} has this device switched off in its panel (disabled)')
+                if m.get('t') != 'pair' or lane:
                     raise LinkError('unexpected message during handshake')
+                if not self.accepts_pairing(pid):
+                    link.send({'t': 'pair_refused'})
+                    raise LinkError(f'pairing request from {pname} refused: not in join mode and not invited')
                 with self.lock:
                     if self.pairing and time.monotonic() < self.pairing['until']:
                         link.send({'t': 'pair_busy'})
@@ -469,17 +577,22 @@ class LinkNode:
                         self.pairing = None
         with self.lock:
             fresh = self.known.get(pid, {}).get('key') != key.hex()
+            screen = peer.get('screen') if _screen_ok(peer.get('screen')) else self.known.get(pid, {}).get('screen')
             self.known[pid] = {**self.known.get(pid, {}), 'name': pname, 'key': key.hex(), 'addr': link.addr,
                                'port': port if dialer else int(peer.get('port', PORT)), 'platform': peer.get('platform', ''),
-                               **({'paired_at': time.time()} if fresh else {})}
+                               'screen': screen, **({'paired_at': time.time(), 'enabled': True} if fresh else {})}
             _write_private(self.peers_path, self.known)
         if fresh:
+            self.invited.pop(pid, None)
+            self.join_until = 0.0  # one device per join sign: a second one needs its own gesture
             self._emit({'type': 'pair_result', 'ok': True, 'peer': pname, 'id': pid, 'addr': link.addr})
         # Per-direction keys from this connection's fresh exchange, bound to the pairing key.
         base = hmac.new(key, b'cameo-session\x1f' + transcript + b'\x1f' + shared, hashlib.sha256).digest()
         k_d = hmac.new(base, b'dialer->acceptor', hashlib.sha256).digest()
         k_a = hmac.new(base, b'acceptor->dialer', hashlib.sha256).digest()
         link.key(k_d, k_a) if dialer else link.key(k_a, k_d)
+        if lane:
+            return self._lane_up(link, peer, pid, id_d)
         link.sock.settimeout(OFFLINE_S + 2)
         session = Session(self, link, peer, dialer_id=id_d)
         with self.lock:
@@ -519,7 +632,64 @@ class LinkNode:
             raise LinkError('pairing rejected: ' + reason)
         return k
 
+    # -- input lane --------------------------------------------------------------------------------
+    def _lane_up(self, link, peer, pid, dialer_id):
+        link.sock.settimeout(None)  # idle between gestures; it is closed with the main link or when control ends
+        session = Session(self, link, peer, dialer_id=dialer_id)
+        session.lane = True
+        with self.lock:
+            old = self.lanes.get(pid)
+            self.lanes[pid] = session
+        if old and old is not session:
+            old.link.close()
+        threading.Thread(target=session.reader, name=f'link-lane-{pid}', daemon=True).start()
+        return session
+
+    def open_lane(self, peer_id):
+        """Dials the input lane to a connected peer in the background (send_fast uses the main link until it is up)."""
+        s = self.sessions.get(peer_id)
+        lane = self.lanes.get(peer_id)
+        if not s or (lane and not lane.link.closed):
+            return
+
+        def dial():
+            try:
+                sock = socket.create_connection((s.link.addr, s.port), timeout=4)
+            except OSError as e:
+                self._log('lane_failed', peer=s.name, reason=str(e))
+                return
+            sock.settimeout(10)
+            link = Link(sock, s.link.addr)
+            try:
+                self._handshake(link, dialer=True, port=s.port, lane='input')
+            except (LinkError, ValueError, KeyError, TypeError) as e:
+                self._log('lane_failed', peer=s.name, reason=str(e))
+                link.close()
+        threading.Thread(target=dial, name='link-lane-dial', daemon=True).start()
+
+    def close_lane(self, peer_id):
+        lane = self.lanes.pop(peer_id, None)
+        if lane:
+            lane.link.close()
+
+    def send_fast(self, peer_id, header):
+        """Pointer input: on the input lane when it is up, else on the main link."""
+        lane = self.lanes.get(peer_id)
+        if lane and not lane.link.closed:
+            try:
+                lane.link.send(header)
+                return True
+            except LinkError:
+                pass
+        return self.send(peer_id, header)
+
     def _session_gone(self, s):
+        if getattr(s, 'lane', False):
+            with self.lock:
+                if self.lanes.get(s.id) is s:
+                    del self.lanes[s.id]
+            return
+        self.close_lane(s.id)  # the lane never outlives the main link
         with self.lock:
             if self.sessions.get(s.id) is not s:
                 return
@@ -529,7 +699,10 @@ class LinkNode:
 
     # -- discovery (best effort; typing the address is the guaranteed path) ---------------------
     def _beacon(self):
-        return json.dumps({'cameo': 1, 'id': self.id, 'name': self.name, 'port': self.port, 'platform': sys.platform}).encode()
+        now = time.monotonic()
+        invite = [pid for pid, until in self.invited.items() if until > now and pid not in self.known]
+        return json.dumps({'cameo': 1, 'id': self.id, 'name': self.name, 'port': self.port, 'platform': sys.platform,
+                           'screen': self.screen, 'join': self.joining(), 'invite': invite}).encode()
 
     def _beacon_loop(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -561,21 +734,38 @@ class LinkNode:
             except OSError:
                 break
             if isinstance(m, dict) and m.get('cameo') == 1:
-                self._seen(m.get('id'), m.get('name', ''), addr, m.get('port', PORT), m.get('platform', ''))
+                invite = m.get('invite') if isinstance(m.get('invite'), list) else []
+                self._seen(m.get('id'), m.get('name', ''), addr, m.get('port', PORT), m.get('platform', ''),
+                           screen=m.get('screen'), join=m.get('join') is True, invite=[str(i)[:40] for i in invite[:32]])
 
-    def _seen(self, pid, name, addr, port, platform=''):
+    def _seen(self, pid, name, addr, port, platform='', screen=None, join=None, invite=None):
+        """A beacon or an mDNS record. join / invite are None from mDNS (it carries no live state): keep the last."""
         if not isinstance(pid, str) or pid == self.id:
             return
         try:
             port = int(port)
         except (TypeError, ValueError):
             return
-        new = pid not in self.discovered
-        self.discovered[pid] = {'name': str(name)[:60], 'addr': addr, 'port': port, 'platform': str(platform)[:20], 'seen': time.time()}
-        if new:
-            self._emit({'type': 'discovered', 'peer': name, 'addr': addr})
+        old = self.discovered.get(pid, {})
+        d = {'name': str(name)[:60], 'addr': addr, 'port': port, 'platform': str(platform)[:20], 'seen': time.time(),
+             'screen': screen if _screen_ok(screen) else old.get('screen'),
+             'join': old.get('join', False) if join is None else join,
+             'invite': old.get('invite', []) if invite is None else invite}
+        self.discovered[pid] = d
+        if not old or (old.get('join'), self.id in old.get('invite', [])) != (d['join'], self.id in d['invite']):
+            if not old:
+                self._emit({'type': 'discovered', 'peer': name, 'addr': addr})
             self._emit({'type': 'peers'})
-        if pid in self.known and pid not in self.sessions and port:
+        if pid not in self.known:
+            if self.id in d['invite']:
+                if time.monotonic() - self.invited_by.get(pid, -100) > JOIN_S:
+                    self._emit({'type': 'invited', 'peer': d['name'], 'id': pid})
+                self.invited_by[pid] = time.monotonic()
+            self._maybe_pair(pid, d)
+            return
+        if not self.known[pid].get('enabled', True):
+            return
+        if pid not in self.sessions and port:
             if self.known[pid].get('addr') != addr:  # the peer's address changed (DHCP): remember the new one
                 with self.lock:
                     self.known[pid]['addr'], self.known[pid]['port'] = addr, port
@@ -591,7 +781,8 @@ class LinkNode:
         try:
             self.zc = Zeroconf()
             info = ServiceInfo(SERVICE, f'{self.id}.{SERVICE}', addresses=[socket.inet_aton(self.ip)], port=self.port,
-                               properties={'id': self.id, 'name': self.name, 'platform': sys.platform})
+                               properties={'id': self.id, 'name': self.name, 'platform': sys.platform,
+                                           'screen': 'x'.join(map(str, self.screen or []))})
             self.zc.register_service(info)
         except Exception as e:
             self._log('mdns_unavailable', error=str(e)[:200])
@@ -610,7 +801,8 @@ class LinkNode:
                 if not found or not found.parsed_addresses():
                     return
                 props = {k.decode(): (v or b'').decode(errors='replace') for k, v in (found.properties or {}).items()}
-                node._seen(props.get('id'), props.get('name', ''), found.parsed_addresses()[0], found.port, props.get('platform', ''))
+                node._seen(props.get('id'), props.get('name', ''), found.parsed_addresses()[0], found.port, props.get('platform', ''),
+                           screen=_screen_text(props.get('screen', '')))
 
             def remove_service(self, zc, kind, name):
                 pass

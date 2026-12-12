@@ -126,6 +126,60 @@ TWO_HANDS_QUIET = .8
 QUIET_KEEPS = ('clap', 'move', 'drag', 'drop', 'resize-end', 'level', 'sign-cancel')
 
 
+# Join devices: both hands open (palm), apart (not a clap) and still, held JOIN_HOLD. It starts join mode, or says
+# yes to a pairing code on screen; while a code is shown, a fist held JOIN_FIST says no.
+JOIN_HOLD = 1.5
+JOIN_STILL = .3      # palm widths the main hand may travel during the hold
+JOIN_FIST = .6
+
+
+class JoinSign:
+    """Two open palms held still -> 'join'; with answer=True a fist held -> 'no'. A detection gap shorter than DROPOUT
+    keeps the hold. One answer per hold: the hands must change before it fires again."""
+
+    def __init__(self, answer=False):
+        self.answer = answer
+        self.reset()
+
+    def reset(self):
+        self.since = self.fist_since = self.anchor = None
+        self.seen_at = self.fist_seen_at = -100
+        self.fired = self.fist_fired = False
+        self.progress = 0.0
+
+    def update(self, frame, now):
+        self.progress = 0.0
+        pose = frame.get('pose') if frame else None
+        two = bool(frame) and frame.get('hands', 1) >= 2 and pose == 'palm' and frame.get('pose2') == 'palm' \
+            and frame.get('gap') is not None and frame['gap'] > CLAP_APART
+        if self.answer and pose == 'fist':
+            self.fist_since = self.fist_since if self.fist_since is not None and now - self.fist_seen_at <= DROPOUT else now
+            self.fist_seen_at = now
+            self.progress = min(1, (now - self.fist_since) / JOIN_FIST)
+            if self.progress >= 1 and not self.fist_fired:
+                self.fist_fired = True
+                return 'no'
+            return None
+        if now - self.fist_seen_at > DROPOUT:
+            self.fist_since, self.fist_fired = None, False
+        if not two:
+            if now - self.seen_at > DROPOUT:
+                self.since = self.anchor = None
+                self.fired = False
+            return None
+        position = (frame.get('palm_x', frame.get('x', 0)), frame.get('palm_y', frame.get('y', 0)))
+        unit = frame.get('unit') or UNIT_DEFAULT
+        if self.since is None or now - self.seen_at > DROPOUT or \
+                math.hypot(position[0] - self.anchor[0], position[1] - self.anchor[1]) / unit > JOIN_STILL:
+            self.since, self.anchor = now, position  # (re)start: moving hands are not holding the sign
+        self.seen_at = now
+        self.progress = min(1, (now - self.since) / JOIN_HOLD)
+        if self.progress >= 1 and not self.fired:
+            self.fired = True
+            return 'join'
+        return None
+
+
 class Clap:
     def __init__(self):
         self.apart_at = self.fired_at = self.last_at = -100
@@ -165,6 +219,7 @@ def family(pose):
 class GestureEngine:
     def __init__(self):
         self.clap = Clap()
+        self.join = JoinSign()
         self.machine = SignMachine()  # measured signs: level lines, circle, sleep (one lifecycle, one in focus)
         self.unit, self.aspect = UNIT_DEFAULT, 1.0  # palm width (frame widths) and frame height / width
         self.near_at = -100  # two hands close together, or a clap: one-hand actions wait
@@ -224,7 +279,15 @@ class GestureEngine:
             self.near_at = now
         elif hands >= 2 and gap is not None and gap < CLAP_APART:
             self.near_at = now
+        joined = self.join.update(frame, now)
         self.step(frame, now, events)
+        if joined:
+            events.append(('join', None))
+        if self.join.progress:
+            # Two open palms belong to the join sign only: they must not arm minimize (palm, then fist) as well.
+            self.palm_at = self.fist_at = -100
+            self.arming = ('join', self.join.progress)
+            events = [event for event in events if event[0] in QUIET_KEEPS + ('join',)]
         if now - self.near_at < TWO_HANDS_QUIET:
             if any(name not in QUIET_KEEPS for name, _ in events):
                 self.palm_at = self.fist_at = -100  # a clap is not a palm or a fist

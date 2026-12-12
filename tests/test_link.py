@@ -10,11 +10,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from cameo.gestures.classic import GestureEngine
 from cameo.link.content import reachable
 from cameo.link.node import LinkNode
 from cameo.link.package import MAGIC, PackageError, Packer, Unpacker, install_into, pack_file, safe_rel, unpack_file
+from cameo.link import share as share_module
 from cameo.link.share import CARRY_TTL, DropDetector, Share
 
 
@@ -176,7 +178,7 @@ class ShareTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.net, self.clock, self.posts, self.delivered = Net(), Clock(), [], []
-        self.shares = {}
+        self.shares, self.seen = {}, []
 
     def device(self, pid, **kw):
         node = FakeNode(self.net, pid, **kw)
@@ -200,6 +202,7 @@ class ShareTest(unittest.TestCase):
                 if until():
                     return True
                 continue
+            self.seen.append(header.get('t'))
             self.shares[peer].on_frame(sender, header, payload)
             if until():
                 return True
@@ -269,7 +272,7 @@ class ShareTest(unittest.TestCase):
         self.pump(lambda: b.armed())
         self.clock.t += CARRY_TTL + 1
         a.tick()
-        self.assertEqual(self.posted('a', 'carry_cancelled')[0]['reason'], 'nothing was dropped within 10 s')
+        self.assertEqual(self.posted('a', 'carry_cancelled')[0]['reason'], f'nothing was dropped within {CARRY_TTL:g} s')
         self.assertTrue(self.pump(lambda: not b.inc))
         self.assertEqual(self.delivered, [])
 
@@ -300,6 +303,81 @@ class ShareTest(unittest.TestCase):
         a.arm('left')
         self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
         self.assertEqual(self.delivered[0][0], 'b')
+
+    def staged(self, share):
+        st = next(iter(share.inc.values()), None)
+        return st and st['complete']
+
+    def test_a_grabbed_file_gets_its_token_and_travels_before_the_hand_leaves(self):
+        a, b = self.device('a'), self.device('b')
+        src = tree(self.dir / 'src')
+        a.grab(lambda: {'kind': 'files', 'paths': src, 'label': 'photo.jpg and 1 more', 'ahead': True})
+        # The hand still holds the grab on A: B already has everything, hidden, and shows nothing.
+        self.assertTrue(self.pump(lambda: self.staged(b)))
+        self.assertIsNone(b.armed())
+        self.assertEqual(self.posted('b', 'incoming'), [])
+        a.arm()
+        self.assertTrue(self.pump(lambda: b.armed()))
+        self.assertEqual(self.posted('b', 'incoming')[0]['ready'], 1.0)
+        mark = len(self.seen)
+        b.claim(.9)
+        self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
+        self.assertNotIn('data', self.seen[mark:])  # the drop moved no bytes: it was instant
+        self.assertIn('SHA-256 match', self.posted('a', 'delivered')[0]['detail'])
+        self.assertEqual(digest(self.dir / 'b' / 'inbox' / 'Pictures' / 'photo.jpg'), digest(src[0]))
+
+    def test_a_grab_opened_here_withdraws_its_token_everywhere(self):
+        a, b, c = self.device('a'), self.device('b'), self.device('c')
+        src = tree(self.dir / 'src')
+        a.grab(lambda: {'kind': 'files', 'paths': src, 'label': 'files', 'ahead': True})
+        self.assertTrue(self.pump(lambda: self.staged(b) and self.staged(c)))
+        a.dropped_here()  # a local drag: the fingers opened on A's camera
+        self.assertTrue(self.pump(lambda: not b.inc and not c.inc))
+        for pid in 'bc':
+            self.assertFalse(any((self.dir / pid / 'inbox' / '.staging').iterdir()))
+            self.assertEqual(self.posted(pid, 'incoming') + self.posted(pid, 'incoming_end'), [])
+
+    def test_a_big_file_waits_after_the_early_part_until_the_hand_leaves(self):
+        a, b = self.device('a'), self.device('b')
+        big = self.dir / 'big.bin'
+        big.write_bytes(os.urandom(5 * 1024 * 1024))
+        with mock.patch.object(share_module, 'PRESEND_EARLY', 1024 * 1024):
+            a.grab(lambda: {'kind': 'files', 'paths': [big], 'label': 'big.bin', 'ahead': True})
+            self.pump(lambda: False, timeout=.6)
+            st = next(iter(b.inc.values()))
+            self.assertFalse(st['complete'])
+            self.assertLessEqual(st['unpacker'].received, 2 * 1024 * 1024 + 4096)
+            a.arm()
+            self.assertTrue(self.pump(lambda: self.staged(b)))
+        b.claim(.9)
+        self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
+        self.assertEqual(digest(self.dir / 'b' / 'inbox' / 'Files' / 'big.bin'), digest(big))
+
+    def test_a_device_without_space_for_the_token_still_gets_it_after_the_drop(self):
+        a, b = self.device('a'), self.device('b')
+        src = [tree(self.dir / 'src')[0]]
+        full = shutil._ntuple_diskusage(10, 10, 0)
+        with mock.patch.object(share_module.shutil, 'disk_usage', return_value=full):
+            a.grab(lambda: {'kind': 'files', 'paths': src, 'label': 'photo.jpg', 'ahead': True})
+            self.assertTrue(self.pump(lambda: a.out and a.out['peers'].get('b', {}).get('nospace')))
+        self.assertEqual(b.inc, {})
+        a.arm()
+        self.assertTrue(self.pump(lambda: b.armed()))
+        b.claim(.9)
+        self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
+        self.assertTrue((self.dir / 'b' / 'inbox' / 'Pictures' / 'photo.jpg').exists())
+
+    def test_send_it_to_screen_two_by_voice_needs_no_drop(self):
+        a, b, c = self.device('a'), self.device('b'), self.device('c')
+        src = [tree(self.dir / 'src')[0]]
+        self.assertEqual(a.send_to('b'), 'nothing is held')
+        a.grab(lambda: {'kind': 'files', 'paths': src, 'label': 'photo.jpg', 'ahead': True})
+        self.wait_resolved(a)
+        self.assertEqual(a.send_to('c'), 'ok')  # still in the hand here: offered and given to C at once
+        self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
+        self.assertEqual(self.posted('a', 'delivered')[0]['peer'], 'C')
+        self.assertTrue((self.dir / 'c' / 'inbox' / 'Pictures' / 'photo.jpg').exists())
+        self.assertFalse((self.dir / 'b' / 'inbox' / 'Pictures').exists())
 
     def test_only_web_pages_are_opened(self):
         a, b = self.device('a'), self.device('b')
@@ -332,11 +410,12 @@ class NodeTest(unittest.TestCase):
         self.addCleanup(lambda: [n.stop() for n in self.nodes])
 
     def node(self, name, port=None, confirm=True, on_frame=None):
-        received = queue.Queue()
+        received, events = queue.Queue(), []
         node = LinkNode(self.dir / name, name=name, port=port or free_port(), bind='127.0.0.1', discovery=False, caps=['camera'],
                         confirm=lambda peer, code, role: received.put(('code', code)) or confirm,
-                        on_frame=on_frame or (lambda peer, h, p: received.put((peer, h, p))))
-        node.received = received
+                        on_frame=on_frame or (lambda peer, h, p: received.put((peer, h, p))), on_event=events.append,
+                        screen=[1920, 1080])
+        node.received, node.events = received, events
         node.start()
         self.nodes.append(node)
         return node
@@ -352,8 +431,11 @@ class NodeTest(unittest.TestCase):
     def test_pair_send_encrypted_and_reconnect_without_pairing_again(self):
         a, b = self.node('A'), self.node('B')
         self.wait(lambda: a.listening and b.listening)
+        a.join_mode()  # two open palms on A: it accepts a pairing request
         b.connect('127.0.0.1', a.port, allow_pair=True)
         self.assertTrue(self.wait(lambda: a.online() and b.online()))
+        self.assertFalse(a.joining())  # one device per join sign
+        self.assertEqual(a.peers()[b.id]['screen'], [1920, 1080])
         code_a, code_b = a.received.get(timeout=2), b.received.get(timeout=2)
         self.assertEqual(code_a, code_b)  # both screens showed the same code
         self.assertTrue(b.send(a.id, {'t': 'hello-app', 'n': 1}, b'\x00payload'))
@@ -371,6 +453,7 @@ class NodeTest(unittest.TestCase):
     def test_pairing_declined_on_one_device_pairs_neither(self):
         a, b = self.node('A', confirm=False), self.node('B')
         self.wait(lambda: a.listening)
+        a.join_mode()
         b.connect('127.0.0.1', a.port, allow_pair=True)
         self.wait(lambda: not b.dial_targets, timeout=5)
         time.sleep(.3)
@@ -384,6 +467,81 @@ class NodeTest(unittest.TestCase):
         time.sleep(1)
         self.assertEqual(a.online() + b.online(), [])
 
+    def paired(self):
+        a, b = self.node('A'), self.node('B')
+        self.wait(lambda: a.listening and b.listening)
+        a.join_mode()
+        b.connect('127.0.0.1', a.port, allow_pair=True)
+        self.assertTrue(self.wait(lambda: a.online() and b.online()))
+        return a, b
+
+    def test_a_device_that_is_not_joining_refuses_pairing(self):
+        a, b = self.node('A'), self.node('B')
+        self.wait(lambda: a.listening)
+        b.connect('127.0.0.1', a.port, allow_pair=True)  # nobody showed two palms on A, nor ticked B there
+        self.assertTrue(self.wait(lambda: any(e.get('type') == 'pair_result' for e in b.events), timeout=5))
+        result = next(e for e in b.events if e.get('type') == 'pair_result')
+        self.assertFalse(result['ok'])
+        self.assertIn('not accepting', result['reason'])
+        self.assertTrue(a.received.empty())  # A never showed a code
+        self.assertEqual((a.known, b.known), ({}, {}))
+
+    def test_a_device_switched_off_in_the_panel_stays_disconnected(self):
+        a, b = self.paired()
+        a.set_enabled(b.id, False)
+        self.assertTrue(self.wait(lambda: not a.online() and not b.online()))
+        time.sleep(1.5)  # B keeps redialing; A refuses it
+        self.assertEqual(a.online() + b.online(), [])
+        self.assertIn(b.id, a.known)  # still paired: ticking it again reconnects without a code
+        codes = sum(e.get('type') == 'pair_code' for e in a.events)
+        a.set_enabled(b.id, True)
+        self.assertTrue(self.wait(lambda: a.online() and b.online()))
+        self.assertEqual(sum(e.get('type') == 'pair_code' for e in a.events), codes)  # no code asked again
+
+    def test_devices_that_accept_each_other_pair_by_themselves(self):
+        for inviter_is_smaller in (True, False):
+            with self.subTest(inviter_is_smaller=inviter_is_smaller):
+                a, b = self.node('A' + str(inviter_is_smaller)), self.node('B' + str(inviter_is_smaller))
+                self.wait(lambda: a.listening and b.listening)
+                small, large = sorted((a, b), key=lambda n: n.id)
+                inviter, joiner = (small, large) if inviter_is_smaller else (large, small)
+                # Beacons, by hand (discovery is off on loopback): each sees the other.
+                inviter._seen(joiner.id, joiner.name, '127.0.0.1', joiner.port, join=False, invite=[])
+                inviter.invite(joiner.id)  # ticked in the inviter's panel
+                joiner._seen(inviter.id, inviter.name, '127.0.0.1', inviter.port, join=False, invite=[joiner.id])
+                self.assertTrue(any(e.get('type') == 'invited' for e in joiner.events))
+                self.assertEqual((a.known, b.known), ({}, {}))  # the joiner has not accepted yet
+                joiner.join_mode()  # two open palms on the joiner
+                joiner._seen(inviter.id, inviter.name, '127.0.0.1', inviter.port, join=False, invite=[joiner.id])
+                inviter._seen(joiner.id, joiner.name, '127.0.0.1', joiner.port, join=True, invite=[])
+                self.assertTrue(self.wait(lambda: a.online() and b.online()))
+                self.assertEqual(a.received.get(timeout=2), b.received.get(timeout=2))  # the same code on both
+
+    def test_the_input_lane_carries_pointer_frames_and_closes_with_the_link(self):
+        a, b = self.paired()
+        b.open_lane(a.id)
+        self.assertTrue(self.wait(lambda: a.id in b.lanes and b.id in a.lanes))
+        self.assertTrue(b.send_fast(a.id, {'t': 'input', 'seq': 1, 'ev': [['move', .5, .5]]}))
+        frame = a.received.get(timeout=2)
+        while frame[0] == 'code':  # the pairing codes shown earlier
+            frame = a.received.get(timeout=2)
+        self.assertEqual((frame[0], frame[1]['t']), (b.id, 'input'))
+        self.assertEqual(len(a.sessions), 1)  # the lane is not a second device
+        a.set_enabled(b.id, False)  # the main link goes: the lane with it
+        self.assertTrue(self.wait(lambda: not a.lanes and not b.lanes))
+
+    def test_an_unpaired_device_cannot_open_an_input_lane(self):
+        a, b = self.node('A'), self.node('B')
+        self.wait(lambda: a.listening)
+        a.join_mode()
+        link_sock = socket.create_connection(('127.0.0.1', a.port))
+        from cameo.link.node import Link, LinkError
+        link = Link(link_sock, '127.0.0.1')
+        with self.assertRaises(LinkError):
+            b._handshake(link, dialer=True, port=a.port, lane='input')
+        time.sleep(.3)
+        self.assertEqual((a.known, a.lanes), ({}, {}))
+
     def test_folder_through_the_real_link(self):
         shares, posts = {}, []
         a = self.node('A', on_frame=lambda peer, h, p: shares['A'].on_frame(peer, h, p))
@@ -391,6 +549,7 @@ class NodeTest(unittest.TestCase):
         shares['A'] = Share(a, self.dir / 'inA', posts.append, lambda kind, info: ('verified', {}))
         shares['B'] = Share(b, self.dir / 'inB', posts.append, lambda kind, info: ('verified', {}))
         self.wait(lambda: a.listening)
+        a.join_mode()
         b.connect('127.0.0.1', a.port, allow_pair=True)
         self.assertTrue(self.wait(lambda: a.online() and b.online()))
         src = self.dir / 'big'

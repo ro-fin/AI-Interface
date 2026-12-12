@@ -24,6 +24,33 @@ class GesturesTest(unittest.TestCase):
             events.extend(self.engine.update(frame(pose, **values), self.now))
         return events
 
+    def test_two_open_palms_held_join_once_and_do_not_minimize(self):
+        two = dict(hands=2, pose2='palm', gap=3.0)
+        events = [e[0] for e in self.hold('palm', 1.0, **two)]
+        self.assertNotIn('join', events)  # not yet: 1.5 s
+        events += [e[0] for e in self.hold('palm', 1.5, **two)]
+        self.assertEqual(events.count('join'), 1)
+        events = [e[0] for e in self.hold('fist', 1.5)]
+        self.assertNotIn('minimize', events)  # the palms were the join sign, not the start of minimize
+
+    def test_one_palm_a_clap_or_moving_palms_do_not_join(self):
+        self.assertNotIn('join', [e[0] for e in self.hold('palm', 3)])
+        self.assertNotIn('join', [e[0] for e in self.hold('palm', 3, hands=2, pose2='palm', gap=1.5)])  # close together: a clap
+        self.assertNotIn('join', [e[0] for e in self.hold('palm', 3, hands=2, pose2='fist', gap=3.0)])
+        moving = []
+        for i in range(60):
+            self.now += .05
+            moving += [e[0] for e in self.engine.update(frame('palm', hands=2, pose2='palm', gap=3.0, palm_x=.2 + (i % 2) * .2, unit=.08), self.now)]
+        self.assertNotIn('join', moving)
+
+    def test_answering_a_code_a_fist_says_no(self):
+        from cameo.gestures.classic import JoinSign
+        sign, now, answers = JoinSign(answer=True), 0.0, []
+        for _ in range(20):
+            now += .05
+            answers.append(sign.update(frame('fist'), now))
+        self.assertEqual([a for a in answers if a], ['no'])
+
     def test_pointing_then_palm_no_longer_opens(self):
         # Opening moved to the thumb-index tap (user's choice); the palm only arms minimize.
         self.hold('point')

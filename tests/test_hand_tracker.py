@@ -102,6 +102,29 @@ class HandTrackerTest(unittest.TestCase):
         self.assertEqual(message['pose'], 'point')
         self.assertEqual(message['hands'], 2)
 
+    def labels(self, *names):
+        # MediaPipe's labels as this camera reports them: 'Left' is the person's left hand.
+        return [[P(category_name=n, score=.95)] for n in names]
+
+    def test_the_left_hand_is_the_share_hand_and_never_drives_the_main_signs(self):
+        for _ in range(5):
+            message = self.tracker.update([hand('two', dx=.2), hand('point', dx=-.2)], None, self.labels('Left', 'Right'), self.t)
+            self.t += .04
+        self.assertEqual(message['pose'], 'point')   # the right hand (main) points
+        self.assertEqual(message['left']['pose'], 'two')
+        self.assertEqual(message['hands'], 2)
+        # Only the left hand in view: no main hand, but the share hand is reported.
+        for _ in range(3):
+            message = self.tracker.update([hand('fist')], None, self.labels('Left'), self.t)
+            self.t += .04
+        self.assertFalse(message['hand'])
+        self.assertEqual(message['left']['pose'], 'fist')
+
+    def test_an_unsure_handedness_guess_is_an_ordinary_hand(self):
+        message = self.tracker.update([hand('point')], None, [[P(category_name='Left', score=.4)]], self.t + .04)
+        self.assertTrue(message['hand'])
+        self.assertNotIn('left', message)
+
     def test_dark_frame_is_brightened_and_bright_frame_untouched(self):
         import cv2
         import numpy as np

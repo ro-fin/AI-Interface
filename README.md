@@ -73,7 +73,13 @@ Say **"Hey Cameo"**, then a command, or hold **Ctrl+Alt+A** while speaking: "max
 Grab something on one computer, carry your closed hand to another computer running Cameo, open your hand there: it arrives.
 
 1. **Once per Windows device**: run `scripts\setup_link.ps1` (install.ps1 does it). It opens TCP 47820 / UDP 47821 / mDNS in Windows Firewall on *Private* networks only and makes `.cameo` files open with Cameo. Your network must be **Private** (Settings > Network & internet); on Public, Windows blocks it. On Linux, open the same ports in any firewall. `python -m cameo doctor` checks all of this.
-2. **Pair** (once): rail > **Devices**. Other Cameo devices on the same network appear under *Nearby*; press **Pair** (or type the other device's address). Both screens show a 6-digit code: confirm on **both** if they match. Optionally say which side of this screen the other device stands on (left/right).
+2. **Connect** (once per device): rail > **Devices** lists every Cameo device on this Wi-Fi. **Tick** the ones to connect, or
+   show **two open palms** (1.5 s) on both devices (join mode, 60 s). A device only accepts pairing while its own person
+   ticked the other one or is in join mode. Both screens show a 6-digit code: if it matches, confirm on **both** (button,
+   or two open palms again; a fist says no). Unticking a paired device disconnects it but keeps the pairing.
+   **Screens**: the same panel shows the connected devices as tiles (*Screen 1, 2, 3…*); drag them to where they stand
+   (left / right / above / below), *Identify* shows each screen's number, *Make … Screen 1* renumbers. Every connected
+   device keeps the same layout. Per device: **Receive files** (on) and **Allow pointer control from other screens** (off).
 3. **Grab**: four fingers closed with the thumb out, held a moment (or thumb + index + middle open, then close to a fist), over:
    - a **browser window**: the page itself goes (address, not a picture). A page on `localhost` is sent with this device's network address, so the other device opens this device's running web app.
    - a **file, folder or selection** on the desktop or in Explorer: the files go (the whole selection if you grab a selected item).
@@ -81,7 +87,19 @@ Grab something on one computer, carry your closed hand to another computer runni
 4. **Carry**: move the closed hand out of this camera's view. Every paired device online now waits for the drop ("DROP HERE" on its HUD); small files (up to 25 MB) are already sent to them in the background.
 5. **Drop**: in front of the other device's camera, open your closed hand to an open palm (or press **Do it** on its card). The device whose camera sees it opens the page in a new tab, or saves the files in its **inbox** and shows them (pictures, videos, audio, PDFs open; programs and scripts are only shown in their folder, never run).
 
-Opening the hand back on the first computer takes it back; nothing dropped within 10 s cancels it. Nothing moves or is deleted on the sending side, ever.
+Opening the hand back on the first computer takes it back; nothing dropped within 30 s cancels it. Nothing moves or is deleted on the sending side, ever.
+
+**With the LEFT hand** (the share hand; the right hand keeps every other sign): **point** at a file, hold **index + middle**
+(0.5 s) to select it, **close** the hand to take it, move the closed hand out of view and **open** it at the other device.
+Selecting gives the file a token at once: every connected device starts receiving it in the background (the first
+256 MB while you still hold it, up to 4 GB once the hand leaves), so opening the hand there shows it immediately.
+Opening the hand again on the first device puts it back and the others delete what they received. Voice: "send it to
+screen two" sends what you hold without walking; "go to screen two" moves the pointer there.
+
+**Pointer across screens**: push the pointer against a screen edge and keep pushing (0.3 palm widths, 0.25 s): it
+continues on the screen placed on that side (if that device allows pointer control). Pointing, clicks, right click,
+double click, scroll and zoom work there; window signs wait. Push back across the edge to return; Ctrl+Alt+P on either
+device stops it. The controlled device's own guards still apply (its physical mouse, held keys, lock screen).
 
 **Inbox**: `D:\Cameo\Inbox` when there is a D: drive, else `~/Cameo/Inbox` (set `CAMEO_INBOX` to change it), sorted into Pictures, Videos, Music, Documents, Files and Folders.
 

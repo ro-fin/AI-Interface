@@ -53,11 +53,23 @@ def resolve(grab, bridge, ip, outbox):
     if (grab['kind'] == 'window' and app == 'explorer') or grab.get('icon') == 'desktop':
         files = system.files_at(*at)
         if files:
-            return {'kind': 'files', 'paths': files, 'label': files[0].name if len(files) == 1 else f'{files[0].name} and {len(files) - 1} more'}
+            # ahead: real files get their token at the grab and start travelling before the hand leaves.
+            return {'kind': 'files', 'paths': files, 'label': files[0].name if len(files) == 1 else f'{files[0].name} and {len(files) - 1} more',
+                    'ahead': True}
     if grab['kind'] == 'window' and grab.get('hwnd'):
         path = window_picture(grab['hwnd'], grab.get('title', ''), Path(outbox))
         return {'kind': 'files', 'paths': [path], 'label': f"picture of {grab.get('title') or 'the window'}"}
     return None
+
+
+def files_under(at):
+    """The left hand's selection: the files under the pointer on the desktop or in a folder window (the whole
+    selection when the pointer is on a selected item), sent ahead at once. None when the pointer is not on a file."""
+    files = system.files_at(*at)
+    if not files:
+        return None
+    return {'kind': 'files', 'paths': files, 'label': files[0].name if len(files) == 1 else f'{files[0].name} and {len(files) - 1} more',
+            'ahead': True}
 
 
 def clean_outbox(outbox, days=2):

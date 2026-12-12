@@ -12,3 +12,6 @@ bridge/host/cameo_bridge_host.sh
 bridge/host/dev.cameo.bridge.json
 # MediaPipe hand model (download it, see README)
 cameo/models/*.task
+# Local state and inbox (Start Cameo.bat keeps them in this folder)
+/state
+/inbox

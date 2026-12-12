@@ -1,10 +1,11 @@
 """Vision worker process (ARCHITECTURE.md §4.1-4.2): owns the camera and the hand model, never decides actions.
 
 Sends one frame dict per processed image over a multiprocessing pipe:
-{'t', 'hand', 'conf', 'x', 'y', 'pinch', 'palm', 'speed', 'fps', 'hands', 'gap', 'unit', 'aspect', 'light'}
+{'t', 'hand', 'conf', 'x', 'y', 'pinch', 'palm', 'speed', 'fps', 'hands', 'gap', 'pose2', 'unit', 'aspect', 'light'}
 (x, y = mirrored index tip, 0..1; unit = palm width in frame widths; aspect = frame height / width)
 Up to two hands are tracked: signs come from one main hand (the one nearest to where the main hand was),
-and 'gap' (palm centre distance / hand size) is sent while both are seen, for the clap.
+and 'gap' (palm centre distance / hand size) is sent while both are seen, for the clap; 'pose2' is the other hand's
+pose (two open palms = join devices).
 
 Landmark protocol (HandTracker, user's request 2026-09-28 "it didn't detect properly"): every frame's landmarks are
   1. checked: a main hand whose size jumps by more than GLITCH_SIZE in one frame is a misdetection and skipped
@@ -32,6 +33,13 @@ GLITCH_FRAMES = 3
 SMOOTH_CUTOFF, SMOOTH_BETA = 2.0, 12.0          # image points (frame widths): 2 Hz when still, opens up with speed
 WORLD_CUTOFF, WORLD_BETA = 2.0, 40.0            # world points (metres: smaller numbers, so a larger beta)
 DARK = 80            # mean brightness below which the frame is brightened before detection
+# The person's LEFT hand is the share hand (point, index + middle selects a file, close takes it, open drops it): it
+# is reported apart as 'left' and never drives the other signs. On the owner's webcam MediaPipe's "Left" is the
+# person's left hand (checked live: the opposite reading took the left hand for the right). CAMEO_SWAP_HANDS=1 for a
+# camera that reports them the other way round; CAMEO_SHARE_HAND=off makes the left hand an ordinary hand again.
+SHARE_HAND = os.environ.get('CAMEO_SHARE_HAND', 'left') != 'off'
+LEFT_LABEL = 'Right' if os.environ.get('CAMEO_SWAP_HANDS') else 'Left'
+LEFT_SCORE = .6      # handedness confidence needed to treat a hand as the left one
 LIGHT_TARGET = 115
 
 
@@ -89,6 +97,16 @@ def main_hand(hands, previous):
     return min(range(len(hands)), key=lambda i: math.hypot(hands[i][0].x - previous[0], hands[i][0].y - previous[1]))
 
 
+def left_index(handedness):
+    """Index of the person's left hand in MediaPipe's result, or None."""
+    if not SHARE_HAND:
+        return None
+    for i, guess in enumerate(handedness or []):
+        if guess and guess[0].category_name == LEFT_LABEL and guess[0].score >= LEFT_SCORE:
+            return i
+    return None
+
+
 def gap(a, b):
     size = (dist(a[0], a[9]) + dist(b[0], b[9])) / 2 or 1
     return dist(a[9], b[9]) / size
@@ -117,17 +135,41 @@ class Steady:
         return [Point(f[0](p.x, t), f[1](p.y, t), f[2](getattr(p, 'z', 0.0), t)) for f, p in zip(self.filters, points)]
 
 
+class ShareTracker:
+    """The left (share) hand: its own filters and pose classifier, so it never disturbs the main hand's."""
+
+    def __init__(self):
+        self.classifier = PoseClassifier()
+        self.image = Steady(SMOOTH_CUTOFF, SMOOTH_BETA)
+        self.seen_at = -100
+
+    def update(self, points, world, t, aspect):
+        if t - self.seen_at >= GAP_KEEP:
+            self.classifier.reset()
+            self.image.reset()
+        self.seen_at = t
+        points = self.image(points, t)
+        pose = self.classifier.classify(points, world if world is not None and len(world) == 21 else None)
+        return {'pose': pose['pose'] if pose else None, 'x': 1 - points[8].x, 'y': points[8].y,
+                'palm_x': 1 - points[9].x, 'palm_y': points[9].y, 'size': round(dist(points[0], points[9]), 3),
+                'unit': round(palm_size([Point(p.x, p.y * aspect) for p in points]), 4),
+                'points': [(round(1 - p.x, 4), round(p.y, 4)) for p in points]}
+
+
 class HandTracker:
     """Landmarks of one frame -> the frame message (see the landmark protocol above). No camera or model here."""
 
     def __init__(self):
         self.classifier = PoseClassifier()
+        self.classifier2 = PoseClassifier()  # the second hand: only its pose is read (two open palms)
+        self.share = ShareTracker()
         self.palm = PalmDetector()
         self.image, self.world = Steady(SMOOTH_CUTOFF, SMOOTH_BETA), Steady(WORLD_CUTOFF, WORLD_BETA)
         self.reset()
 
     def reset(self):
         self.classifier.reset()
+        self.classifier2.reset()
         self.image.reset()
         self.world.reset()
         self.previous = self.wrist = self.size = None
@@ -139,7 +181,16 @@ class HandTracker:
         aspect: frame height / width, so 'unit' (the palm width signs are measured in) is in frame widths."""
         if not hands:
             return self.missing(t)
-        main = main_hand(hands, self.wrist)
+        left = left_index(handedness)
+        share = None
+        if left is not None:
+            share = self.share.update(hands[left], worlds[left] if len(worlds or []) > left else None, t, aspect)
+        pool = [i for i in range(len(hands)) if i != left]  # the left hand never drives the main signs
+        if not pool:
+            message = self.missing(t)
+            message.update(hands=len(hands), left=share)
+            return message
+        main = pool[main_hand([hands[i] for i in pool], self.wrist)]
         points = hands[main]
         size = palm_size(points)
         if self.size and abs(size / self.size - 1) > GLITCH_SIZE and self.glitches < GLITCH_FRAMES and t - self.seen_at < GAP_KEEP:
@@ -158,9 +209,17 @@ class HandTracker:
         world = self.world(world, t) if world is not None and len(world) == 21 else None
         message, self.previous = features(points, world, self.previous, self.palm, t)
         message['conf'] = handedness[main][0].score if len(handedness or []) > main else 1
+        if share:
+            message['left'] = share
         message['hands'] = len(hands)
         if len(hands) >= 2:
             message['gap'] = round(gap(hands[0], hands[1]), 3)
+            other = 1 if main == 0 else 0
+            world2 = worlds[other] if len(worlds or []) > other and len(worlds[other]) == 21 else None
+            pose2 = self.classifier2.classify(hands[other], world2)
+            message['pose2'] = pose2['pose'] if pose2 else None
+        else:
+            self.classifier2.reset()
         pose = self.classifier.classify(points, world)
         message['pose'] = pose['pose'] if pose else None
         message['roll'] = round(pose['roll'], 1) if pose else None
