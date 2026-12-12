@@ -39,6 +39,40 @@ DOCK = [  # (section, buttons, columns, compact)
 STATUS_COLOUR = {'verified': GREEN, 'failed': RED, 'blocked': RED, 'unverified': AMBER, 'pending_user': AMBER, 'sent': AMBER, 'cancelled': DIM}
 
 
+def scrollable(parent, bg=GLASS):
+    """A vertically scrollable frame filling `parent` (scrollbar and mouse wheel; the bar shows only when needed)."""
+    outer = tk.Frame(parent, bg=bg)
+    outer.pack(fill='both', expand=True)
+    canvas = tk.Canvas(outer, bg=bg, highlightthickness=0, borderwidth=0)
+    bar = tk.Scrollbar(outer, orient='vertical', command=canvas.yview, width=10)
+    body = tk.Frame(canvas, bg=bg)
+    window = canvas.create_window(0, 0, window=body, anchor='nw')
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.pack(side='left', fill='both', expand=True)
+
+    def fit(_=None):
+        canvas.configure(scrollregion=(0, 0, body.winfo_reqwidth(), body.winfo_reqheight()))
+        needed = body.winfo_reqheight() > canvas.winfo_height() > 1
+        if needed and not bar.winfo_ismapped():
+            bar.pack(side='right', fill='y')
+        elif not needed and bar.winfo_ismapped():
+            bar.pack_forget()
+            canvas.yview_moveto(0)
+    body.bind('<Configure>', fit)
+    canvas.bind('<Configure>', lambda e: (canvas.itemconfigure(window, width=e.width), fit()))
+
+    def wheel(event):
+        try:  # Windows sends the wheel to the focused window: scroll the area under the pointer instead
+            under = event.widget.winfo_containing(event.x_root, event.y_root)
+        except (tk.TclError, AttributeError):
+            return
+        if under is not None and str(under).startswith(str(outer)) and body.winfo_reqheight() > canvas.winfo_height():
+            canvas.yview_scroll(-1 if (getattr(event, 'delta', 0) > 0 or getattr(event, 'num', 0) == 4) else 1, 'units')
+    for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):  # Windows / X11
+        parent.bind_all(sequence, wheel, add='+')
+    return body
+
+
 class Hud:
     def __init__(self, root, on_ui, on_quit=None):
         """on_ui(action) is called for dock buttons pressed with the mouse (source 'hud').
@@ -289,29 +323,31 @@ class Hud:
         self.minimize_button.pack(side='right', padx=(8, 0))
         self.mode = tk.Label(head, text='ACTIVE', bg=GLASS, fg=CYAN, font=(FONT, 11, 'bold'))
         self.mode.pack(side='right')
-        chips = tk.Frame(self.rail, bg=GLASS)
+        # The footer is fixed at the bottom and the header at the top; everything between scrolls, so on a short
+        # screen (or with many devices listed) no section is cut off.
+        foot = tk.Frame(self.rail, bg=GLASS)
+        foot.pack(side='bottom', fill='x', padx=12, pady=12)
+        body = scrollable(self.rail)
+        chips = tk.Frame(body, bg=GLASS)
         chips.pack(fill='x', padx=16)
         self.chips = {}
         for name in ('mic', 'hand', 'bridge'):
             label = tk.Label(chips, text=f'● {name}', bg=GLASS, fg=DIM, font=(FONT, 10))
             label.pack(side='left', padx=(0, 12))
             self.chips[name] = label
-        self.chips['link'] = tk.Label(self.rail, text='● devices', bg=GLASS, fg=DIM, font=(FONT, 10), anchor='w')
+        self.chips['link'] = tk.Label(body, text='● devices', bg=GLASS, fg=DIM, font=(FONT, 10), anchor='w')
         self.chips['link'].pack(fill='x', padx=16)  # its own row: the three above already fill the rail's width
         # Connection details of each paired device (filled by devices()); empty when the link is off.
-        self.device_panel = tk.Frame(self.rail, bg='#0B141C')
+        self.device_panel = tk.Frame(body, bg='#0B141C')
         self.device_panel.pack(fill='x', padx=16, pady=(4, 0))
         self.device_rows = []
-        self.ticker = tk.Label(self.rail, text='Say "Hey Cameo" or raise your hand', bg=GLASS, fg=DIM, font=(MONO, 11), wraplength=RAIL_WIDTH - 32, justify='left', anchor='w')
+        self.ticker = tk.Label(body, text='Say "Hey Cameo" or raise your hand', bg=GLASS, fg=DIM, font=(MONO, 11), wraplength=RAIL_WIDTH - 32, justify='left', anchor='w')
         self.ticker.pack(fill='x', padx=16, pady=(12, 4))
-        self.target_chip = tk.Label(self.rail, text='No target', bg='#102030', fg=CYAN, font=(FONT, 11), anchor='w', padx=8, pady=6, wraplength=RAIL_WIDTH - 40, justify='left')
+        self.target_chip = tk.Label(body, text='No target', bg='#102030', fg=CYAN, font=(FONT, 11), anchor='w', padx=8, pady=6, wraplength=RAIL_WIDTH - 40, justify='left')
         self.target_chip.pack(fill='x', padx=16, pady=(6, 10))
-        # The footer is packed before the dock so that on a short screen the action log shrinks, not the Pause button.
-        foot = tk.Frame(self.rail, bg=GLASS)
-        foot.pack(side='bottom', fill='x', padx=12, pady=12)
         for section, buttons, columns, compact in DOCK:
-            tk.Label(self.rail, text=section, bg=GLASS, fg=DIM, font=(FONT, 9, 'bold')).pack(anchor='w', padx=16, pady=(8, 2))
-            grid = tk.Frame(self.rail, bg=GLASS)
+            tk.Label(body, text=section, bg=GLASS, fg=DIM, font=(FONT, 9, 'bold')).pack(anchor='w', padx=16, pady=(8, 2))
+            grid = tk.Frame(body, bg=GLASS)
             grid.pack(fill='x', padx=12)
             for index, (action, label) in enumerate(buttons):
                 button = tk.Button(grid, text=label, bg='#0F1B26', fg=TEXT, activebackground='#17324A', activeforeground=TEXT, relief='flat',
@@ -319,15 +355,15 @@ class Hud:
                 button.grid(row=index // columns, column=index % columns, sticky='ew', padx=4, pady=3 if compact else 4)
                 grid.columnconfigure(index % columns, weight=1, uniform=section)
                 self.buttons[f'dock:{action}'] = button
-        self.card = tk.Frame(self.rail, bg='#2A2110')
+        self.card = tk.Frame(body, bg='#2A2110')
         self.card_text = tk.Label(self.card, text='', bg='#2A2110', fg=AMBER, font=(FONT, 11), wraplength=RAIL_WIDTH - 50, justify='left')
         self.card_text.pack(fill='x', padx=8, pady=6)
         row = tk.Frame(self.card, bg='#2A2110')
         row.pack(fill='x', padx=6, pady=(0, 6))
         tk.Button(row, text='Do it', command=lambda: self.on_ui('control.confirm'), bg='#3A2E12', fg=TEXT, relief='flat').pack(side='left', expand=True, fill='x', padx=2)
         tk.Button(row, text='Cancel', command=lambda: self.on_ui('control.cancel'), bg='#3A2E12', fg=TEXT, relief='flat').pack(side='left', expand=True, fill='x', padx=2)
-        tk.Label(self.rail, text='ACTIONS', bg=GLASS, fg=DIM, font=(FONT, 9, 'bold')).pack(anchor='w', padx=16, pady=(12, 2))
-        self.log = tk.Frame(self.rail, bg=GLASS)
+        tk.Label(body, text='ACTIONS', bg=GLASS, fg=DIM, font=(FONT, 9, 'bold')).pack(anchor='w', padx=16, pady=(12, 2))
+        self.log = tk.Frame(body, bg=GLASS)
         self.log.pack(fill='x', padx=16)
         self.pause_button = tk.Button(foot, text='Pause  (Ctrl+Alt+P)', bg='#2A2110', fg=AMBER, relief='flat', font=(FONT, 11), command=lambda: self.on_ui('control.toggle'))
         self.pause_button.pack(fill='x')

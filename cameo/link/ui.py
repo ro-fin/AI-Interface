@@ -1,7 +1,7 @@
 """The Devices window (pair, place, forget) and the pairing prompt. Tk, on the UI thread only."""
 import tkinter as tk
 
-from ..hud import AMBER, CYAN, DIM, EDGE, FONT, GLASS, GREEN, MONO, RED, TEXT
+from ..hud import AMBER, CYAN, DIM, EDGE, FONT, GLASS, GREEN, MONO, RED, TEXT, scrollable
 from .node import PORT
 
 BUTTON = {'bg': '#0F1B26', 'fg': TEXT, 'activebackground': '#17324A', 'activeforeground': TEXT, 'relief': 'flat', 'font': (FONT, 10)}
@@ -50,7 +50,10 @@ class DevicesWindow:
         top.title('Cameo - devices')
         top.configure(bg=GLASS)
         top.attributes('-topmost', True)
-        top.geometry('580x820')
+        # Never taller than the screen: everything inside scrolls instead (small screens, many devices).
+        top.geometry(f"600x{min(820, top.winfo_screenheight() - 100)}")
+        outer = top
+        top = scrollable(outer)
         self.status = tk.StringVar(value='')
         head = tk.Frame(top, bg=GLASS)
         head.pack(fill='x', padx=16, pady=(14, 4))
