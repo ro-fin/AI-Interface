@@ -2,10 +2,12 @@
 closed hand out of this camera's view to another device and open it there. The right hand keeps every other sign.
 
 States: idle -> selected (index + middle held still SELECT_HOLD) -> holding (fist held TAKE_HOLD) -> carried (the
-closed hand left the camera: the receiving device's camera sees it open). Opening the hand while holding puts it back;
+closed hand left the camera: the receiving device's camera sees it open). Over a browser window, open palm (PAGE_OPEN)
+then fist within PAGE_WINDOW takes the page in one move: idle -> holding. Opening the hand while holding puts it back;
 a selection not taken within SELECTED_TTL is let go. Pure: no I/O, time is passed in.
 
 Events: ('share-point', (x, y)) every pointing frame; ('share-select', (x, y)); ('share-take', None);
+('share-grab', (palm_x, palm_y)) for open palm -> fist (the runtime takes the browser page under the hand);
 ('share-carry', (palm_x, palm_y)) where the hand was last seen; ('share-put-back', None); ('share-unselect', why).
 """
 import math
@@ -17,6 +19,8 @@ SELECT_STILL = .3     # palm widths of travel allowed while selecting
 TAKE_HOLD = .3        # a fist held this long takes the selection
 OPEN_HOLD = .2        # an open hand this long while holding puts it back here
 SELECTED_TTL = 15.0   # a selection not taken by then is let go
+PAGE_OPEN = .3        # open palm held this long ...
+PAGE_WINDOW = 1.5     # ... then a fist starting within this long takes the page (held TAKE_HOLD)
 DROPOUT = .3          # a detection gap shorter than this keeps every hold
 OPEN = ('palm', 'four', 'three')
 CLOSED = ('fist', 'thumb')
@@ -31,6 +35,7 @@ class ShareHand:
         self.last = None          # the last left-hand frame (where a carried hand left the view)
         self.fired = False        # one event per hold
         self.selected_at = 0.0
+        self.opened_at = -100.0   # when an open palm was last held PAGE_OPEN (idle): the start of open -> close
         self.progress = None      # (sign, 0..1) of a hold in progress, for the HUD's arc
 
     def update(self, left, now):
@@ -67,6 +72,13 @@ class ShareHand:
             if held >= TAKE_HOLD:
                 self.state, self.fired = HOLDING, True
                 events.append(('share-take', None))
+        elif family == 'closed' and self.state == IDLE and self.since - self.opened_at <= PAGE_WINDOW and not self.fired:
+            self.progress = ('grab page', min(1, held / TAKE_HOLD))
+            if held >= TAKE_HOLD:
+                self.state, self.fired = HOLDING, True
+                events.append(('share-grab', position))
+        elif family == 'open' and self.state == IDLE and held >= PAGE_OPEN:
+            self.opened_at = now
         elif family == 'open' and self.state == HOLDING and held >= OPEN_HOLD:
             self.state = IDLE
             events.append(('share-put-back', None))

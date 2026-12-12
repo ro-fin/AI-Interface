@@ -1,6 +1,8 @@
 """What a grab picks up for another device (runs on a background thread while the hand carries it):
 
-1. a browser window: the page itself (its address and title from the bridge), never a picture of it
+1. a browser window: the page itself, never a picture of it: the exact address in that window's address bar (UI
+   Automation; the Bridge extension when that cannot be read), and which browser it was, so the other device opens it
+   in the same one
 2. the desktop or an Explorer window: the files under the pointer (or the selection they belong to)
 3. any other window: a picture of that window
 
@@ -39,17 +41,47 @@ def window_picture(hwnd, title, folder):
     return path
 
 
+def as_url(text):
+    """Address bar text -> a full address: browsers hide 'https://' (and 'http://' for local servers)."""
+    text = (text or '').strip()
+    if not text or text.startswith(('http://', 'https://')) or '://' in text:
+        return text
+    host = text.split('/')[0].rsplit(':', 1)[0].lower()
+    local = host in LOOPBACK or host.startswith('127.')
+    return ('http://' if local else 'https://') + text
+
+
+def page_title(title):
+    """'Example Domain - Profile 1 - Microsoft Edge' -> 'Example Domain'."""
+    return (title or '').split(' - ')[0].strip()
+
+
+def page_of(grab, bridge, ip):
+    """The page in a grabbed browser window: {'kind': 'link', 'url', 'title', 'label', 'browser'} or None."""
+    app = grab.get('app', '')
+    if app not in BROWSERS:
+        return None
+    url = as_url(system.browser_address(grab['hwnd'])) if grab.get('hwnd') else ''
+    title = page_title(grab.get('title', ''))
+    if not web_url(url) and bridge is not None and bridge.connected:
+        try:
+            page = bridge.request('page', timeout=1.5) or {}
+        except (ConnectionError, TimeoutError, RuntimeError):
+            page = {}
+        url, title = page.get('url', ''), page.get('title') or title
+    if not web_url(url):
+        return None
+    url = reachable(url, ip)
+    return {'kind': 'link', 'url': url, 'title': title, 'label': title or url, 'browser': app}
+
+
 def resolve(grab, bridge, ip, outbox):
     """grab: {'kind': 'window' | 'mouse', 'at', 'app', 'hwnd', 'title', 'icon'} as Runtime.grab_start recorded it."""
     at, app = grab['at'], grab.get('app', '')
-    if grab['kind'] == 'window' and app in BROWSERS and bridge is not None and bridge.connected:
-        try:
-            page = bridge.request('page', timeout=1.5)
-        except (ConnectionError, TimeoutError, RuntimeError):
-            page = None
-        if page and web_url(page.get('url')):
-            url = reachable(page['url'], ip)
-            return {'kind': 'link', 'url': url, 'title': page.get('title', ''), 'label': page.get('title') or url}
+    if grab['kind'] == 'window':
+        page = page_of(grab, bridge, ip)
+        if page:
+            return page
     if (grab['kind'] == 'window' and app == 'explorer') or grab.get('icon') == 'desktop':
         files = system.files_at(*at)
         if files:

@@ -63,6 +63,7 @@ pw = palm width, about 8 cm: distances mean the same near the camera and far fro
 | LEFT hand: point | every frame, while the right hand is out of view | Move the pointer onto a file | guarded input |
 | LEFT hand: index + middle, held still | 0.5 s, travel < 0.3 pw (arc fills) | Select the file(s) under the pointer: its token is made and it starts travelling to the connected devices | read back |
 | LEFT hand: close to a fist | fist 0.3 s after selecting (within 15 s) | Take the selection | read back |
+| LEFT hand over a browser: open palm, then fist | palm 0.3 s, fist within 1.5 s held 0.3 s | Take that window's exact page address (and which browser); opens in the same browser on the other device | read back |
 | LEFT hand: carry it out of view closed, open it at another device | hand gone 0.3 s while closed; opening here (0.2 s) puts it back | Received there at once (already staged), SHA-256 checked | read back |
 <!-- signs:end -->
 

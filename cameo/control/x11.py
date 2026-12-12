@@ -629,6 +629,11 @@ def hud_shape(window, canvas, key):
 
 
 # -- files (grab and drop between devices) ----------------------------------------------------
+def browser_address(hwnd):
+    """X11 has no UI Automation to read a browser's address bar: the Cameo Bridge extension is the only way there."""
+    return None
+
+
 def files_at(x, y):
     """File managers on X11 expose neither the item under the pointer nor the selection in a common way, so a grab
     there shares a picture of the window instead (the caller's fallback)."""

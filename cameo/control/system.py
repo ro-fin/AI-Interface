@@ -10,6 +10,7 @@ display   brightness() set_brightness()   (percent; brightness() is None where t
 audio     volume() muted() set_volume() set_mute()   (0.0-1.0 of the default playback device; volume() is None without one)
 HUD       hud_prepare() hud_shape() message()
 files     files_at() open_path() reveal()   (files_at is [] on X11: a grab there shares a picture of the window)
+browser   browser_address()   (the address in a browser window's address bar; None on X11, where only the Bridge knows it)
 """
 from ..paths import WINDOWS
 

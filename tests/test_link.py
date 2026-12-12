@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from cameo.gestures.classic import GestureEngine
-from cameo.link.content import reachable
+from cameo.link.content import as_url, page_title, reachable
 from cameo.link.node import LinkNode
 from cameo.link.package import MAGIC, PackageError, Packer, Unpacker, install_into, pack_file, safe_rel, unpack_file
 from cameo.link import share as share_module
@@ -224,7 +224,8 @@ class ShareTest(unittest.TestCase):
         self.assertTrue(self.pump(lambda: b.armed()))
         self.assertTrue(b.claim(.9))
         self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
-        self.assertEqual(self.delivered, [('b', 'link', {'url': 'https://example.com/docs?page=2#top', 'title': 'Docs', 'peer': 'A'})])
+        self.assertEqual(self.delivered, [('b', 'link', {'url': 'https://example.com/docs?page=2#top', 'title': 'Docs', 'peer': 'A',
+                                                         'browser': ''})])
         self.assertIsNone(a.out)
 
     def test_small_files_are_staged_before_the_drop_and_verified_after(self):
@@ -385,6 +386,26 @@ class ShareTest(unittest.TestCase):
         b.on_frame('a', {'t': 'carry', 'x': 'x-1', 'kind': 'link', 'url': 'file:///C:/Windows/System32/calc.exe', 'label': 'x'}, b'')
         self.assertEqual(b.inc, {})
         self.assertEqual(self.net.frames.get_nowait()[2]['t'], 'xfail')
+
+    def test_a_page_opens_in_the_browser_it_came_from(self):
+        a, b = self.device('a'), self.device('b')
+        a.grab(lambda: {'kind': 'link', 'url': 'https://www.google.com/search?q=cameo', 'title': 'cameo - Google Search',
+                        'label': 'cameo - Google Search', 'browser': 'chrome'})
+        self.wait_resolved(a)
+        a.arm()
+        self.assertTrue(self.pump(lambda: b.armed()))
+        b.claim(.9)
+        self.assertTrue(self.pump(lambda: self.posted('a', 'delivered')))
+        self.assertEqual(self.delivered[0][2]['browser'], 'chrome')
+        self.assertEqual(self.delivered[0][2]['url'], 'https://www.google.com/search?q=cameo')
+
+    def test_address_bar_text_becomes_the_exact_address(self):
+        self.assertEqual(as_url('www.google.com/search?q=a+b'), 'https://www.google.com/search?q=a+b')
+        self.assertEqual(as_url('https://example.com/x#y'), 'https://example.com/x#y')
+        self.assertEqual(as_url('localhost:3000/app'), 'http://localhost:3000/app')
+        self.assertEqual(as_url('127.0.0.1:8000'), 'http://127.0.0.1:8000')
+        self.assertEqual(as_url('edge://settings'), 'edge://settings')  # kept as is: the receiver opens only http(s)
+        self.assertEqual(page_title('Example Domain - Profile 1 - Microsoft Edge'), 'Example Domain')
 
     def test_loopback_pages_point_at_this_device(self):
         self.assertEqual(reachable('http://localhost:3000/app?x=1', '192.168.1.20'), 'http://192.168.1.20:3000/app?x=1')

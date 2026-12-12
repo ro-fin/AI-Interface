@@ -91,5 +91,30 @@ def edge():
     return None, None
 
 
+# Process names (targets.BROWSERS) -> the names above: a page carried from Edge opens in Edge on the other device.
+APP_NAMES = {'msedge': 'Microsoft Edge', 'chrome': 'Google Chrome', 'brave': 'Brave', 'chromium': 'Chromium', 'firefox': 'Firefox'}
+
+
+def by_app(app):
+    """(name, executable, profile) of the browser with that process name if it is installed here, else None."""
+    name = APP_NAMES.get(app)
+    for found, exe, root in installed():
+        if found == name:
+            return found, exe, bridge_profile(root)
+    return None
+
+
+def open_url(app, url):
+    """Opens url in a new tab of that browser (process name). Returns its name, or None when it is not installed."""
+    import subprocess
+    found = by_app(app)
+    if not found:
+        return None
+    name, exe, profile = found
+    args = [str(exe), '-new-tab', url] if name == 'Firefox' else command(exe, profile, url)
+    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **({} if WINDOWS else {'start_new_session': True}))
+    return name
+
+
 def command(exe, profile, *args):
     return [str(exe)] + ([f'--profile-directory={profile}'] if profile else []) + list(args)

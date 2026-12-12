@@ -984,6 +984,10 @@ class Runtime:
         """Shows what another device dropped here (worker thread). Returns (status, evidence)."""
         if kind == 'link':
             url = info['url']
+            # The same browser it came from (Edge stays Edge), when that browser is installed here.
+            opened = browsers.open_url(info.get('browser', ''), url) if info.get('browser') else None
+            if opened:
+                return 'sent', {'detail': f'opened in {opened}'}
             if self.bridge.connected:
                 since = time.monotonic()
                 try:
@@ -1039,6 +1043,9 @@ class Runtime:
             self.sharehand.cancel()
             self.hud.transcript('Sharing needs the device link (Cameo was started without it)', final=True)
             return
+        if action == 'share-grab':
+            self.grab_page()
+            return
         if action == 'share-select':
             from .link.content import files_under
             at = cursor()
@@ -1062,6 +1069,31 @@ class Runtime:
             self.share_label = ''
             self.share.dropped_here()  # withdraws the token: the other devices delete what they staged
             self.hud.transcript('Put back: nothing was sent' if action == 'share-put-back' else f'Selection let go ({value})', final=True)
+
+    def grab_page(self):
+        """Left open palm -> fist: take the exact page of the browser window under the pointer (else the active one)."""
+        from .link.content import page_of
+        from .targets import BROWSERS
+        if not self.link.online():
+            self.sharehand.cancel()  # a resting hand curling shut over a browser must not start anything alone
+            self.hud.transcript('No other device is connected to take a page to (Devices)', final=True)
+            return
+        under = self.registry.at(*cursor())
+        if not under or under.app not in BROWSERS:
+            under = self.registry.active()
+        if not under or under.app not in BROWSERS or not under.id.startswith('win:'):
+            self.sharehand.cancel()
+            self.hud.transcript('Left open → close takes a browser page: point at a browser window first', final=True)
+            return
+        info = {'kind': 'window', 'at': cursor(), 'app': under.app, 'hwnd': int(under.id[6:], 16), 'title': under.title}
+
+        def read():  # background: reading the address bar takes a moment
+            page = page_of(info, self.bridge, self.link.ip)
+            self.events.put({'kind': 'link', 'event': {'type': 'page_grabbed', 'page': page}})
+            return page
+        self.share.grab(read)
+        self.share_label = 'HOLDING PAGE · CARRY YOUR CLOSED LEFT HAND TO THE OTHER SCREEN'
+        self.log.write({'type': 'share-hand', 'grab_page': under.id, 'app': under.app})
 
     def pair_frame(self, feature, t):
         """While a pairing code is on screen the hand only answers it: two open palms = yes, a fist = no."""
@@ -1161,6 +1193,18 @@ class Runtime:
         kind = ev.get('type')
         if kind == 'net_log':
             self.log.write({'type': 'link', 'event': ev})
+            return
+        if kind == 'page_grabbed':
+            page = ev['page']
+            if page:
+                self.hud.transcript(f"Took the page: {page['label'][:60]} ({page['url'][:80]})", final=True)
+                x, y = cursor()
+                self.hud.toast(x + 14, y + 14, f"Page: {page['label'][:40]}", CYAN)
+            elif self.sharehand.state == 'holding':
+                self.sharehand.cancel()
+                self.share_label = ''
+                self.share.dropped_here()
+                self.hud.transcript("Couldn't read that page's address (a new tab or a browser settings page?)", final=True)
             return
         if kind == 'frame':
             if ev['h'].get('t') == 'layout':

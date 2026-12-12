@@ -51,6 +51,19 @@ class ShareHandTest(unittest.TestCase):
         self.assertEqual(self.hold(None, .2), [])  # under the dropout: still holding
         self.assertEqual(self.hand.state, 'holding')
 
+    def test_open_palm_then_fist_takes_the_page_in_one_move(self):
+        self.hold(left('palm'), .4)
+        self.assertEqual(self.hold(left('fist'), .5), ['share-grab'])
+        self.assertEqual(self.hand.state, 'holding')
+        self.assertEqual(self.hold(None, .5), ['share-carry'])
+
+    def test_a_fist_long_after_the_palm_is_not_a_page_grab(self):
+        self.hold(left('palm'), .4)
+        self.hold(left('point'), 2.0)
+        self.assertNotIn('share-grab', self.hold(left('fist'), .5))
+        self.hold(left('palm'), .1)  # too short to count as the open palm
+        self.assertNotIn('share-grab', self.hold(left('fist'), .5))
+
     def test_a_selection_not_taken_is_let_go(self):
         self.hold(left('two'), .7)
         self.now += SELECTED_TTL + 1

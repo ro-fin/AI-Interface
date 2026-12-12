@@ -59,6 +59,8 @@ def rows():
         ('LEFT hand: index + middle, held still', f'{h.SELECT_HOLD:g} s, travel < {h.SELECT_STILL:g} pw (arc fills)',
          'Select the file(s) under the pointer: its token is made and it starts travelling to the connected devices', VERIFIED),
         ('LEFT hand: close to a fist', f'fist {h.TAKE_HOLD:g} s after selecting (within {h.SELECTED_TTL:g} s)', 'Take the selection', VERIFIED),
+        ('LEFT hand over a browser: open palm, then fist', f'palm {h.PAGE_OPEN:g} s, fist within {h.PAGE_WINDOW:g} s held {h.TAKE_HOLD:g} s',
+         "Take that window's exact page address (and which browser); opens in the same browser on the other device", VERIFIED),
         ('LEFT hand: carry it out of view closed, open it at another device', f'hand gone {h.DROPOUT:g} s while closed; '
          f'opening here ({h.OPEN_HOLD:g} s) puts it back', 'Received there at once (already staged), SHA-256 checked', VERIFIED),
     ]

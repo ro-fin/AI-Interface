@@ -564,6 +564,29 @@ def _shell_pick(name, selected, folder):
     return []
 
 
+# Address bar names (Edge / Chrome / Brave in English) and Firefox's automation id; any edit whose text looks like
+# an address is the last resort (other UI languages name the bar differently).
+ADDRESS_BAR_NAMES = ('Address and search bar', 'Search or enter web address', 'Search or enter address')
+
+
+def browser_address(hwnd):
+    """The text in a browser window's address bar (UI Automation), or None. Read without focusing or typing."""
+    import uiautomation as auto
+    with auto.UIAutomationInitializerInThread():
+        try:
+            window = auto.ControlFromHandle(hwnd)
+            candidates = [window.EditControl(searchDepth=14, Name=name) for name in ADDRESS_BAR_NAMES]
+            candidates += [window.EditControl(searchDepth=16, AutomationId='urlbar-input'), window.EditControl(searchDepth=14)]
+            for control in candidates:
+                if control.Exists(.2, .05):
+                    value = control.GetValuePattern().Value.strip()
+                    if value and ' ' not in value and ('.' in value or value.startswith(('http://', 'https://', 'localhost'))):
+                        return value
+        except Exception:  # a window closing, or a browser without UI Automation support
+            return None
+    return None
+
+
 def files_at(x, y):
     """Files under a screen point in the shell: the item under the pointer on the desktop or in an Explorer window
     (the whole selection when that item is part of it, or when no item is under the pointer). [] when there is none.

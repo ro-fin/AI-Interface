@@ -221,7 +221,7 @@ class Share:
         head = {'t': 'carry', 'x': out['x'], 'kind': content['kind'], 'label': content.get('label', '')[:200],
                 'ttl': CARRY_TTL, 'from': self.node.name}
         if content['kind'] == 'link':
-            head.update(url=content['url'], title=content.get('title', '')[:300])
+            head.update(url=content['url'], title=content.get('title', '')[:300], browser=str(content.get('browser', ''))[:20])
         else:
             head.update(size=content['size'], count=content['count'], stage=content['size'] <= PRESEND_MAX)
         for p in peers:
@@ -541,7 +541,8 @@ class Share:
         try:
             if st['kind'] == 'link':
                 meta = st['meta']
-                status, evidence = self.deliver('link', {'url': meta['url'], 'title': meta.get('title', ''), 'peer': st['name']})
+                status, evidence = self.deliver('link', {'url': meta['url'], 'title': meta.get('title', ''), 'peer': st['name'],
+                                                         'browser': str(meta.get('browser', ''))[:20]})
                 receipt.update(status=status, detail=evidence.get('detail', ''))
                 self.post({'type': 'received', 'peer': st['name'], 'label': st['label'], 'kind': 'link', 'status': status,
                            'url': meta['url']})
